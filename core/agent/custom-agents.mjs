@@ -50,10 +50,18 @@ export class CustomAgentLoader {
           const disallowedTools = meta['disallowed-tools']
             ? meta['disallowed-tools'].split(',').map(s => s.trim()).filter(Boolean)
             : []
+          // omitClaudeMd（对齐官方同名 frontmatter 字段）：该子 agent 不加载
+          // 用户 / 项目 / 本地三处 CLAUDE.md。给「所需信息全在委派 prompt 里」的
+          // 角色用（官方的 comment-analyst 就是这类）。
+          // 「true」/「yes」/「1」都算开 —— frontmatter 是手写 YAML 片段，
+          // 用户不会记得必须是字符串 'true'。
+          const omitRaw = String(meta.omitClaudeMd ?? meta['omit-claude-md'] ?? '').trim().toLowerCase()
+          const omitClaudeMd = ['true', 'yes', '1', 'on'].includes(omitRaw)
           this.agents.set(name, {
             description: meta.description || `自定义 agent: ${name}`,
             toolNames,
             disallowedTools,
+            omitClaudeMd,
             maxTurns: Number(meta.maxTurns) || 30,
             promptAddition: `\n# 你的角色：自定义子 Agent (${name})\n${body}\n**重要**：你运行在后台，永远不要调用 AskUserQuestion。\n`,
             source: full,
@@ -71,6 +79,7 @@ export class CustomAgentLoader {
         description: cfg.description,
         toolNames: cfg.toolNames,
         disallowedTools: cfg.disallowedTools || [],
+        omitClaudeMd: cfg.omitClaudeMd === true,
         maxTurns: cfg.maxTurns,
         promptAddition: cfg.promptAddition,
       }

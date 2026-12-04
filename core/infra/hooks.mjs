@@ -258,6 +258,8 @@ export class HookManager {
       PROMPT: context.prompt || '',
       // Stop
       STOP_REASON: context.reason || '',
+      // Stop: 模型本轮正文全文（TOOL_OUTPUT 是单行且有长度限制，正文多行传不进去）
+      STOP_TEXT: context.output || '',
       // PermissionDenied（官方 schema：reason / tool_use_id）
       PERMISSION_DENIED_REASON: context.reason || '',
       TOOL_USE_ID: context.toolUseId || '',

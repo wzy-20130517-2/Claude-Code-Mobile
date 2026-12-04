@@ -2,6 +2,7 @@
 import { writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { checkIsolation } from '../infra/isolation.mjs'
 
 // 默认工具配置（安全优先）
 const TOOL_DEFAULTS = {
@@ -349,6 +350,25 @@ export class Tool {
     const perm = await this.checkPermissions(effectiveInput)
     if (perm.behavior === 'deny') {
       throw new Error(`权限被拒绝: ${perm.message || '操作未获授权'}`)
+    }
+    // ── 隔离围栏（对齐官方 worktree isolation）────────────────────
+    //
+    // 【为什么在权限之后】隔离是会话语义，不该被 permissions.json 放行 ——
+    // 否则「隔离会话」就是一句空话。所以它校验的是 perm 之后的最终 input。
+    //
+    // 【为什么在这里而不是各工具内部】官方也是统一执行层做（num137.js 的
+    // 命令守卫 + isolationRoot）。散在 7 个写入工具里迟早漏一个。
+    //
+    // 【scope 从哪来】ctx.isolation 由 Agent 在构造/切 worktree 时注入。
+    // 没有它 = 本会话没隔离，一切照旧（零开销，不影响现有行为）。
+    if (ctx.isolation) {
+      const iso = checkIsolation({
+        toolName: this.name,
+        input: perm.updatedInput || effectiveInput,
+        cwd: ctx.cwd,
+        scope: ctx.isolation,
+      })
+      if (!iso.ok) throw new Error(iso.message)
     }
     // 执行
     const result = await this.execute(perm.updatedInput || effectiveInput, ctx)

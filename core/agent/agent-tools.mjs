@@ -63,15 +63,25 @@ export class InputHistory {
           // 统一走用户数据目录（core/paths.mjs），源码与数据分离。
           : join(DATA_DIR, 'sessions'))
       if (existsSync(sessionsDir)) {
-        const files = readdirSync(sessionsDir).filter(f => f.endsWith('.json'))
+        // JSONL：一行一条消息（首行是 meta）。只读最后 N 行就够，
+        // 不用解析整个文件 —— 会话可能十几 MB。
+        const files = readdirSync(sessionsDir).filter(f => f.endsWith('.jsonl'))
           .map(f => ({ f, t: statSync(join(sessionsDir, f)).mtimeMs }))
           .sort((a, b) => b.t - a.t)
           .slice(0, 10)
         const known = new Set(this.entries.map(e => e.content + '@' + e.timestamp))
         for (const { f } of files) {
           try {
-            const sess = JSON.parse(readFileSync(join(sessionsDir, f), 'utf-8'))
-            const msgs = sess.messages || sess.history || []
+            const raw = readFileSync(join(sessionsDir, f), 'utf-8')
+            let sess = {}
+            const msgs = []
+            for (const line of raw.split('\n')) {
+              if (!line) continue
+              let o
+              try { o = JSON.parse(line) } catch { continue }
+              if (o && o.__meta === true) { sess = o; continue }
+              msgs.push(o)
+            }
             for (const m of msgs) {
               if (m.role !== 'user' || typeof m.content !== 'string') continue
               const text = m.content

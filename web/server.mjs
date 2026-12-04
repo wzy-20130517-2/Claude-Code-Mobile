@@ -372,6 +372,9 @@ function saveRuntime(runtime) {
     providerId: runtime.providerId,
     model: runtime.model || null,
     thinking: runtime.thinking === undefined ? null : !!runtime.thinking,
+    thinkingEffort: runtime.thinkingEffort || null,
+    omitClaudeMd: runtime.omitClaudeMd === true,
+    todos: runtime.todos || [],
     workspacePath: runtime.workspacePath,
     research_mode: runtime.researchMode,
     lastPromptTokens: Number(runtime.lastPromptTokens) || 0,
@@ -907,6 +910,8 @@ function getRuntime(id) {
     thinkingEffort: data.thinkingEffort || undefined,
     workspacePath: data.workspacePath ? normalizeWorkspace(data.workspacePath) : loadWebSettings().workspacePath,
     researchMode: !!data.research_mode,
+    omitClaudeMd: data.omitClaudeMd === true,
+    todos: data.todos || [],
     history: sanitizeHistoryForStorage(data.messages || []), createdAt: data.createdAt || new Date().toISOString(), updatedAt: data.updatedAt || null,
     events: new Set(), running: false, agent: null, controller: null, toolkit: null,
     pendingQuestions: new Map(), steeringQueue: [], commandLoader: null, skillLoader: null, compactService: null,
@@ -1582,7 +1587,6 @@ async function getWebCtxDeps() {
     runModelWizard: null,
     runKeyPoolWizard: null,
     onReload: () => {},                  // /agents 改配置后让 agent 重载；Web 每次命令都新建 ctx，不需额外动作
-    isProtectedPath: () => false,        // incognito 保护路径判断；Web 侧无 incognito 概念
     cols: () => 60,                      // /goal 卡片宽度（与 1830 行的调用点一致）
     getTokens: () => 0,                  // /goal 的 token 预算显示；Web 侧由 server 统计，命令层暂不需要
     recordError: (kind, err) => {
@@ -1598,7 +1602,18 @@ async function getWebCtxDeps() {
     // /save 则是假成功（saveSession 是空实现，什么都没存）。
     // 诊断方式：用 buildWebCtx 不带 deps 跑一遍注册表命令，看哪些抛错。
     sessionStore: store,
-    saveSession: (rt) => saveRuntime(rt),
+    saveSession: (rt) => {
+      if (rt.agent) rt.history = rt.agent.getHistory()
+      saveRuntime(rt)
+    },
+    setSessionId: (rt, id) => {
+      runtimes.delete(rt.id)
+      rt.id = id
+      runtimes.set(id, rt)
+      if (rt.agent) rt.agent.sessionId = id
+      const sub = rt.toolkit?.registry?.get('Agent')
+      if (sub) sub.sessionId = id
+    },
     // /resume 无参时用：取最近一次保存的会话。
     // Web 没有 index.mjs 的 setupAutoSession（那是终端专用的自动保存），
     // 所以这里直接问 store —— 逻辑与 core/session-auto.mjs 的 tryResume 一致：
@@ -1670,7 +1685,7 @@ async function executeSlashCommand(runtime, raw) {
     // 只有**真的读 ctx.agent** 的命令才放这里。
     // /load /save /rename /resume /delete 是纯会话元数据操作，不需要 agent
     // —— 放进来会让它们白白等一次 buildAgent（实测首次 28 秒）。
-    const NEEDS_AGENT = new Set(['branch', 'rewind', 'copy'])
+    const NEEDS_AGENT = new Set(['branch', 'rewind', 'copy', 'clear', 'reset', 'new', 'clear-history', 'clear-restore', 'resume'])
     if (NEEDS_AGENT.has(name)) {
       try { await buildAgent(runtime) } catch (e) {
         console.warn(`[web slash] /${name} 预备 agent 失败:`, e?.message || e)
@@ -2172,12 +2187,6 @@ async function executeSlashCommand(runtime, raw) {
       ? '**持续模式已开启** — 我不再主动结束，会一直盯着队列继续做，直到你手动停止。'
       : '**持续模式已关闭** — 恢复正常：完成一轮就交还控制权。' }
   }
-  if (name === 'incognito') {
-    runtime.incognito = !runtime.incognito
-    return { kind: 'output', text: runtime.incognito
-      ? '**隐私模式已开启** — 本轮不写会话历史、不记记忆。'
-      : '**隐私模式已关闭** — 恢复正常记录。' }
-  }
   if (name === 'export') {
     const hist = runtime.history || []
     const md = hist.map(m => {
@@ -2387,15 +2396,15 @@ async function buildAgent(runtime) {
   const canRunWebTool = async (tool, input) => {
     const name = tool?.name || String(tool || '')
     if (isolatedTools.has(name)) return false
-    // Bash：与 CLI 同语义——只看 deny 列表，其余放行（plan 模式除外，交给 resolve）
+    // Bash：走 resolve()，让 plan 只读约束和危险命令拦截都生效。
+    //
+    // 【原来这里是手写分支：plan 才 resolve，其余只看 deny 列表】后果是
+    // 危险命令判定（resolve 第 0.5 步）在这条路径上被绕过。现在统一交给
+    // resolve() —— 放行语义没变（Bash 不在装饰工具表，default/acceptEdits
+    // 都会走到最后 return true），只是把硬约束接上了。
     if (name === 'Bash') {
-      const mode = webPermManager.getMode()
-      if (mode === 'plan') {
-        const r = webPermManager.resolve('Bash', input || {}, tool)
-        return r.allowed
-      }
-      const rules = webPermManager.loadRules()
-      return !rules.deny.includes('Bash')
+      const r = webPermManager.resolve('Bash', input || {}, tool, runtime.workspacePath || process.cwd())
+      return r.allowed
     }
     // 传 tool 实例（同 CLI）：破坏性判定要看参数，见 permissions.mjs resolve 的说明
     const r = webPermManager.resolve(name, input || {}, tool)
@@ -2455,7 +2464,7 @@ async function buildAgent(runtime) {
   // 本会话内不生效 —— 正是 Web 侧一直没发现的坑）。见下方 wrapper。
 
   const sessionPrompt = `${WEB_SYSTEM_PROMPT}\n\n# 当前 Web session\n- sessionId: ${runtime.id}\n- workspace: ${workspace}\n- Provider: ${providerId}\n- Model: ${activeModel || provider.model || '(unknown)'}\n- Protocol: ${provider.protocol || 'openai'}`
-  const toolkit = createEngineToolkit({ cwd: workspace, sessionId: runtime.id, historyFile: WEB_HISTORY_PATH, sessionsDir: SESSION_ROOT, skillsDirs: skillLoader.rootDirs, commandsDirs: commandLoader.roots, api, askUser,
+  const toolkit = createEngineToolkit({ cwd: workspace, sessionId: runtime.id, omitClaudeMd: runtime.omitClaudeMd === true, historyFile: WEB_HISTORY_PATH, sessionsDir: SESSION_ROOT, skillsDirs: skillLoader.rootDirs, commandsDirs: commandLoader.roots, api, askUser,
   // 【2026-09-20 清理】原来这里传了 includeRestart: false —— 但 createEngineToolkit
   // 根本没有这个参数（Restart 工具 2026-08-25 就整个删了，CLI 也没有）。
   // 传一个不存在的参数会让人以为「Web 禁用了重启，CLI 有」，属于误导。
@@ -2530,7 +2539,7 @@ async function buildAgent(runtime) {
   // 「设置页改了回复偏好，本会话内模型看不到」。现在挪到这里每取现读：
   // 设置页保存（/api/profile）、/style 命令改完，下一轮对话即生效。
   const baseGetSystemPrompt = toolkit.getSystemPrompt.bind(toolkit)
-  toolkit.getSystemPrompt = () => baseGetSystemPrompt()
+  toolkit.getSystemPrompt = (skipClaudeMd) => baseGetSystemPrompt(skipClaudeMd)
     + (projectStore.buildPromptSection(runtime.id) || '')
     + (() => { try { return buildProfilePrompt(loadWebProfile()) } catch { return '' } })()
 
@@ -2576,7 +2585,7 @@ async function buildAgent(runtime) {
       emit(runtime, 'tool_result', { id: block?.id, result: typeof result === 'string' ? result : JSON.stringify(result ?? '', null, 2), error: !!meta.error })
       // 【检查点】工具结果是天然的分段边界：这一步做完了，落一次盘
       try { runtime._autosave?.checkpoint?.() } catch {}
-    }, onTodoUpdate: todos => { runtime.lastTodos = Array.isArray(todos) ? todos : []; emit(runtime, 'todos', { todos: runtime.lastTodos }) }, onUsage: usage => { const t = Number(usage?.promptTokens) || 0; if (t > 0) { runtime.lastPromptTokens = t; emit(runtime, 'context_size', { tokens: t, limit: config.maxContextTokens || 1000000, exact: true }) } } })
+    }, onTodoUpdate: todos => { runtime.todos = Array.isArray(todos) ? todos : []; runtime.lastTodos = runtime.todos; emit(runtime, 'todos', { todos: runtime.todos }) }, onUsage: usage => { const t = Number(usage?.promptTokens) || 0; if (t > 0) { runtime.lastPromptTokens = t; emit(runtime, 'context_size', { tokens: t, limit: config.maxContextTokens || 1000000, exact: true }) } } })
   // 【实时指标】CLI 状态行每轮刷新「轮/首字/吞吐」，Web 原来完全没有这个反馈。
   // 这里在每轮结束时推一次（onTurnEnd），指标本身直接取 agent.getMetrics() —— 同源同口径。
   agent.onTurnEnd = (turns) => {
@@ -3638,7 +3647,7 @@ const server = http.createServer(async (req, res) => {
               runtime.commandLoader = null
               runtime.compactService = null
             }
-            store.save(id, { sessionId: id, title: runtime.title, providerId: runtime.providerId, model: runtime.model, workspacePath: runtime.workspacePath, research_mode: runtime.researchMode, createdAt: runtime.createdAt, updatedAt: runtime.updatedAt || new Date().toISOString(), messages: runtime.history, display: {} })
+            saveRuntime(runtime)
             return json(res, 200, sessionPayload(runtime))
           }
           const data = store.load(id)
@@ -3841,12 +3850,13 @@ const server = http.createServer(async (req, res) => {
               // 而前端走 MarkdownRenderer（react-markdown），连续空格被折叠成 1 个，
               // 缩进层级消失，读起来就"敷衍"了。
               // 这里打上 isCommandOutput 标记，前端据此改用 <pre> 保留原始格式。
-              runtime.history = [...(runtime.history || []), { role: 'user', content: historyInput, hidden: true, webCommand: true }, { role: 'assistant', content: [{ type: 'text', text: output }], isCommandOutput: true }]
+              runtime.history = [...(runtime.agent?.getHistory() || runtime.history || []), { role: 'user', content: historyInput, hidden: true, webCommand: true }, { role: 'assistant', content: [{ type: 'text', text: output }], isCommandOutput: true }]
+              runtime.agent?.setHistory(runtime.history)
               runtime.updatedAt = new Date().toISOString()
               saveRuntime(runtime)
               emit(runtime, 'command_result', { content: output, refreshModels: !!commandResult.refreshModels, session: sessionPayload(runtime) })
             }
-            return json(res, 202, { accepted: true, command: true, kind: commandResult.kind, refreshModels: !!commandResult.refreshModels })
+            return json(res, 202, { accepted: true, command: true, sessionId: runtime.id, kind: commandResult.kind, refreshModels: !!commandResult.refreshModels })
           }
           runMessage(runtime, body.content, body.attachments || []).catch(error => emit(runtime, 'error', { message: error?.message || String(error) }))
           return json(res, 202, { accepted: true })

@@ -84,6 +84,15 @@ export function createEngineToolkit(opts = {}) {
   const contextFiles = opts.contextFiles === false
     ? []
     : (Array.isArray(opts.contextFiles) ? opts.contextFiles : ClaudeMdLoader.load(cwd))
+  /**
+   * 会话级「不注入 CLAUDE.md」开关（由 /new nomemory 设定）。
+   *
+   * 【为什么用开关而不是把 contextFiles 清空】contextFiles 在构造时加载一次，
+   * 清空后想恢复就得重新读盘；而且 CLI 侧还要区分「本来就没有 CLAUDE.md」
+   * 和「被关掉了」。用开关就不动数据源，只在拼提示词时跳过。
+   */
+  let omitClaudeMd = opts.omitClaudeMd === true
+  const setOmitClaudeMd = (on) => { omitClaudeMd = !!on }
 
   const multiUndo = new MultiUndoStore(opts.undoRoot)
   multiUndo.init()
@@ -241,6 +250,7 @@ export function createEngineToolkit(opts = {}) {
     subAgentTool = new SubAgentTool({
       api: opts.api || null,
       systemPromptBase: '',
+      getSystemPrompt: (skipClaudeMd) => getSystemPrompt(skipClaudeMd || omitClaudeMd),
       tools: () => registry.list(),
       onPermissionRequest: opts.onPermissionRequest || (async () => true),
       getSubagentTypes: () => customAgents.mergeInto(BUILTIN_SUBAGENT_TYPES),
@@ -316,11 +326,11 @@ export function createEngineToolkit(opts = {}) {
     return interpolateEnvPrompt(text, cwd)
   }
 
-  function getSystemPrompt() {
+  function getSystemPrompt(skipClaudeMd = omitClaudeMd) {
     const date = new Date().toISOString().slice(0, 10)
     return interpolatePrompt(baseSystemPrompt)
       + sessionStartPrompt.replace('{{DATE}}', date).replace('{{CWD}}', cwd)
-      + ClaudeMdLoader.format(contextFiles)
+      + (skipClaudeMd ? '' : ClaudeMdLoader.format(contextFiles))
       + skillLoader.format()
       + customCommands.formatForPrompt()
       + customAgents.formatForPrompt()
@@ -355,6 +365,9 @@ export function createEngineToolkit(opts = {}) {
     customAgents,
     reloadExtensions: () => { customCommands.reload(); customAgents.reload() },
     getSystemPrompt,
+    // 会话级开关：/new nomemory 通过它设定
+    setOmitClaudeMd,
+    getOmitClaudeMd: () => omitClaudeMd,
     bindApi,
   }
 }

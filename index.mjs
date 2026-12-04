@@ -69,7 +69,7 @@ import { ApplyPatchTool, TestTool, DiagnosticsTool, RepoMapTool, SymbolsTool, Sa
 import { LspTool } from './core/tools/lsp.mjs'
 import { MonitorTool } from './core/tools/tools-monitor.mjs'
 import { CronCreateTool, CronListTool, CronDeleteTool, ScheduleWakeupTool } from './core/tools/tools-cron.mjs'
-import { EnterWorktreeTool, ExitWorktreeTool } from './core/tools/tools-worktree.mjs'
+import { EnterWorktreeTool, ExitWorktreeTool, getWorktreeState } from './core/tools/tools-worktree.mjs'
 import { startCronScheduler, missedOneShots, deleteCronTask } from './core/infra/cron.mjs'
 import { runNonInteractive } from './core/infra/noninteractive.mjs'
 import { killAllChildren } from './core/infra/pty.mjs'
@@ -675,6 +675,23 @@ async function main() {
   }
   // 非交互模式
   const args = process.argv.slice(2)
+  // ── --worktree [name]（对齐官方 CLI 的 --worktree）──
+  //
+  // 官方：启动即进入 worktree，等价于「开完会话马上叫 EnterWorktree」。
+  // 这里只记下意图，真正的切换在 agent 建好之后做 —— 参数解析时
+  // registry / agent 都还不存在。
+  //
+  // 值形如 `ccm --worktree` / `ccm --worktree feat/login`。
+  // 后面跟的是另一个 flag（--xxx）就当作没给名字。
+  let cliWorktree = null
+  {
+    const wi = args.indexOf('--worktree')
+    if (wi !== -1) {
+      const next = args[wi + 1]
+      cliWorktree = (next && !next.startsWith('-')) ? next : ''
+      args.splice(wi, cliWorktree ? 2 : 1)
+    }
+  }
   if (args[0] === '-c' || args[0] === '--command') {
     const prompt = args.slice(1).join(' ')
     if (!prompt) { process.stderr.write('错误: 需要提供命令\n'); process.exit(1) }
@@ -925,10 +942,36 @@ async function main() {
   }
   syncSessionCacheKey()
   let todos = []
-  let incognitoMode = false
-  const protectedProjectRoot = resolve(process.cwd())
+  // omitClaudeMd：本会话不加载 CLAUDE.md（用户/项目/本地三处）。
+  // 对齐官方同名 agent frontmatter 字段，但这是**主会话**级开关 ——
+  // 只省 CLAUDE.md，用户资料 / passive skills / 扩展提示全部照常。
+  let omitClaudeMd = false
+  /**
+   * bgIsolation（对齐官方 settings 的 worktree.bgIsolation）：
+   *   'worktree'（默认）后台子 Agent 在调 EnterWorktree 之前**不能**写主 checkout
+   *   'none'             后台子 Agent 可以直接改工作区
+   *
+   * 【为什么默认 worktree】后台 agent 与用户是并行操作的。它直接改共享工作区时，
+   * 用户手上正在编辑的文件可能被静默覆盖，而且不报错 —— 这是最难查的一类冲突。
+   * 默认隔离掉，需要直改时用 /worktree bgIsolation none 显式放开。
+   *
+   * 注意：官方这个开关管的是 `claude --bg` 那种云端后台会话（CCM 没有这种形态），
+   * 这里落在**后台子 Agent** 上 —— 那是 CCM 里唯一会与用户并行改文件的东西。
+   */
+  const bgIsolation = (() => {
+    const v = config?.worktree?.bgIsolation
+    return v === 'none' ? 'none' : 'worktree'
+  })()
   let sessionTitle = null
   let agent = null
+  /**
+   * 全量保存会话（元数据 + 全部消息）。
+   *
+   * 【现在什么时候用】元数据变了（/rename、切 provider）、/branch 分叉、
+   * 以及退出前的最后一次兜底。**不再用于每轮结束** —— 那条路径改成
+   * appendMessage() 逐条追加，因为全量重写是 O(历史长度)，
+   * 600 条会话一次要 238ms，而追加一条只要 0.16ms。
+   */
   const saveSession = () => sessionStore.save(sessionId, {
     sessionId,
     title: sessionTitle,
@@ -939,21 +982,22 @@ async function main() {
     // 存最近一次 API 返回的 prompt_tokens：重启后直接用这个真值显示上下文占用，
     // 比本地估算准得多（估算对中文误差大，还曾把 47% 算成 138%）。
     lastPromptTokens: agent.getLastPromptTokens?.() || 0,
-    incognito: incognitoMode,
+    // 【必须存】不然 /new nomemory 开的会话一旦 Ctrl+X 重启就变回正常加载，
+    // 用户会以为是「设了没生效」。/resume 也靠它还原。
+    // 删 /incognito 时这个字段被一起删掉了，名字没跟着换过来 —— 别再漏。
+    omitClaudeMd,
   })
-  const isProtectedPath = (value) => {
-    if (typeof value !== 'string' || !value.trim()) return false
-    const p = resolve(value.replace(/^~(?=\/|$)/, homedir()))
-    const rel = relative(protectedProjectRoot, p)
-    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
-  }
-  const inputTouchesProtectedProject = (input = {}) => {
-    const candidates = []
-    for (const key of ['file_path', 'path', 'save_path']) {
-      if (typeof input[key] === 'string') candidates.push(input[key])
-    }
-    if (Array.isArray(input.files)) candidates.push(...input.files.filter(v => typeof v === 'string'))
-    return candidates.some(isProtectedPath)
+  /**
+   * 逐条追加消息到 JSONL —— **高频路径**。
+   *
+   * 每条消息一产生就写，所以「工具跑到一半进程挂了」最多丢当前那一条，
+   * 不像旧实现那样整轮全丢。
+   *
+   * 元数据（标题/开关/token 用量）不走这里：它们变得不频繁，
+   * 由 saveSession() 统一覆盖写首行。
+   */
+  const appendMessage = (msg) => {
+    try { sessionStore.append(sessionId, msg) } catch { /* 落盘失败不拦对话 */ }
   }
 
   // ── 共享 logger（各模块的统一出口）──────────────────────────
@@ -1133,13 +1177,18 @@ async function main() {
   // agent.cwd 不变，后续 Read/Edit/Bash 还在原目录跑，等于没隔离。
   // getCwd/setCwd 读写的都是 agent.cwd（每轮工具调用都从这里取 ctx.cwd）。
   // 用 getter 而不是抓快照：agent 是 let 变量，这里注册时它还是 null。
+  //
+  // CLAUDE.md 注入与 worktree **无关**：进/出 worktree 只切 cwd 和隔离围栏，
+  // 不碰 omitClaudeMd。想不加载 CLAUDE.md 用 /new nomemory（会话级）。
   registry.register(new EnterWorktreeTool({
     getCwd: () => agent?.cwd || process.cwd(),
     setCwd: (p) => { if (agent) agent.cwd = p },
+    setIsolation: (scope) => { if (agent) agent.isolation = scope },
   }))
   registry.register(new ExitWorktreeTool({
     getCwd: () => agent?.cwd || process.cwd(),
     setCwd: (p) => { if (agent) agent.cwd = p },
+    setIsolation: (scope) => { if (agent) agent.isolation = scope },
   }))
   // CompactService 用共享的 moduleLogger（定义见 750 行附近）。
   // 早年这里是个独立的 compactLogger，跟 QQ 桥/automem 各写各的 ——
@@ -1301,7 +1350,6 @@ async function main() {
     + customCommands.formatForPrompt()
     + customAgents.formatForPrompt()
     + `\n\n# 当前权限模式: ${permManager.getMode()}\n装饰性工具 (${[...DECORATIVE_TOOLS].join(', ')}) 在 default 模式下被硬拒绝，除非 /permissions allow <名>。\n`
-  const incognitoPrompt = `\n\n# Incognito 隔离会话\n- 本会话不加载任何 CLAUDE.md。\n- 禁止读取、搜索、列举、修改或通过 shell/git/子 agent 间接访问 ${protectedProjectRoot}。\n- 全局 passive skills 仍然生效。\n`
   /**
    * 取当前生效的回复方式段（替换 SYSTEM_PROMPT 里的 {{OUTPUT_STYLE}}）。
    *
@@ -1324,18 +1372,19 @@ async function main() {
 
   // 用户资料段的读取要吞异常：资料文件损坏不能让整个提示词构建失败
   //（提示词是每轮都建的，抛一次就等于对话崩一次）。
-  // incognito 会话不注入 —— 隔离会话的语义是"不加载任何本地个性化内容"。
   const safeUserProfileSection = () => {
     try { return buildUserProfileSection() } catch { return '' }
   }
 
-  const buildSystemPrompt = () => baseSystemPrompt
+  const buildSystemPrompt = (skipClaudeMd = omitClaudeMd) => baseSystemPrompt
     .replaceAll('{{WORKSPACE}}', getWorkspacePath())
     .replaceAll('{{OUTPUT_STYLE}}', outputStyleSection())
     // 用户资料（称呼/职业/回复偏好）：放 CLAUDE.md 之前 —— 它是"对这个人"的定位，
     // 比"在这个项目里"的项目上下文更基础。每次构建时重读，改完下一轮即生效。
-    + (incognitoMode ? '' : safeUserProfileSection())
-    + (incognitoMode ? incognitoPrompt : ClaudeMdLoader.format(claudeMd))
+    + safeUserProfileSection()
+    // omitClaudeMd：单开这一项时只省 CLAUDE.md 三类（用户/项目/本地），
+    // 别的一概不动 —— 用户资料、扩展提示、passive skills 全部照常。
+    + (skipClaudeMd ? '' : ClaudeMdLoader.format(claudeMd))
     + buildExtensionPrompt()
 
   // 取 QQ 端点用于提示词。getCurrentSystemPrompt 可能在 qqBridge 初始化前被调用
@@ -1416,7 +1465,9 @@ async function main() {
     ]
   }
 
-  const getCurrentSystemPrompt = () => resolveSectionsSync(buildSectionList()).join('')
+  const getCurrentSystemPrompt = (skipClaudeMd = omitClaudeMd) => skipClaudeMd === omitClaudeMd
+    ? resolveSectionsSync(buildSectionList()).join('')
+    : buildSystemPrompt(skipClaudeMd) + resolveSectionsSync(buildSectionList().slice(1)).join('')
 
   // 把「提示词段失效」注入给 Memory 工具 —— 它写 CLAUDE.md 后要重算 base 段，
   // 但直接 import 会成环（agent-tools 被本文件引用），所以用回调。
@@ -1426,34 +1477,17 @@ async function main() {
   // Bash 不向用户弹 y/N，直接执行（2026-09-26：原高危二次确认机制已删）
   const onPermissionRequest = async (tool, input) => {
     const name = tool?.name || tool
-    if (incognitoMode) {
-      const deniedInIncognito = new Set(['Memory', 'Restart', 'UserInputHistory', 'CommandExec', 'Agent'])
-      if (deniedInIncognito.has(name)) {
-        try { process.stderr.write(`\x1b[33m⊘ Incognito 拒绝 ${name}\x1b[0m\n`) } catch {}
-        return false
-      }
-      if (name === 'Bash') {
-        // CLI 本身运行在受保护项目目录；相对命令会天然在这里执行，无法可靠判定间接读取，隔离会话直接禁用 Bash。
-        try { process.stderr.write(`\x1b[33m⊘ Incognito 禁用 Bash（当前 cwd 是 claude-code-mobile）\x1b[0m\n`) } catch {}
-        return false
-      }
-      if (inputTouchesProtectedProject(input || {})) {
-        try { process.stderr.write(`\x1b[33m⊘ Incognito 拒绝访问 claude-code-mobile\x1b[0m\n`) } catch {}
-        return false
-      }
-      if (name === 'Glob' || name === 'Grep' || name === 'HashlineGrep' || name.startsWith('Git')) {
-        const target = input?.path || '.'
-        if (isProtectedPath(target)) {
-          try { process.stderr.write(`\x1b[33m⊘ Incognito 拒绝访问 claude-code-mobile\x1b[0m\n`) } catch {}
-          return false
-        }
-      }
-    }
-    // Bash 一律放行到工具层（deny 列表除外，下面 resolve 仍会拦）
+    // Bash：仍不放任意放行 —— 必须过 resolve()。
+    //
+    // 【原来这里直接 return true 的后果】resolve() 里 plan 模式的只读约束、
+    // 危险命令拦截全被绕过，等于 CLI 侧任何模式下 Bash 都没有保护
+    // （只有在 web/server.mjs 那条路径上 plan 才生效）。
+    // 现在放行逻辑仍然宽松（Bash 不在装饰工具表里，default/acceptEdits 都会
+    // 走到最后 return true），但 plan 和危险判定这两道硬约束终于接上了。
     if (name === 'Bash') {
-      const rules = permManager.loadRules()
-      if (rules.deny.includes('Bash')) {
-        try { process.stderr.write(`\x1b[33m⊘ 拒绝 Bash: permissions.json deny\x1b[0m\n`) } catch {}
+      const r = permManager.resolve(name, input || {}, tool, agent?.cwd || process.cwd())
+      if (!r.allowed) {
+        try { process.stderr.write(`\x1b[33m⊘ 拒绝 Bash: ${r.reason || ''}\x1b[0m\n`) } catch {}
         return false
       }
       return true
@@ -1493,6 +1527,7 @@ async function main() {
     api,
     visionApi,
     systemPromptBase: '',
+    getSystemPrompt: (skipClaudeMd) => getCurrentSystemPrompt(skipClaudeMd || omitClaudeMd),
     tools: () => registry.list(),
     onPermissionRequest,
     getSubagentTypes: () => customAgents.mergeInto(BUILTIN_SUBAGENT_TYPES),
@@ -1501,6 +1536,8 @@ async function main() {
     // （禁改某目录、写前格式化…）对子 Agent **完全不生效** —— 子 Agent 能绕过去，
     // 这是权限漏洞。顺带也才有 SubagentStart / SubagentStop 两个生命周期事件。
     hookManager,
+    // bgIsolation：后台子 Agent 默认不许直接改主工作区（见 bgIsolation 注释）。
+    bgIsolation,
   }))
   const subAgentTool = registry.get('Agent')
   Object.defineProperty(subAgentTool, 'systemPromptBase', {
@@ -1537,6 +1574,13 @@ async function main() {
 
   // 流式输出缓冲：合并多次 chunk 到 microtask flush，避免每字符清/重画 prompt 造成闪烁
   let pendingText = ''
+  /**
+   * 流式渲染的帧节流间隔（ms）。官方 Ink 渲染层的 FRAME_MS 也是 160
+   * （default-34.js:168 num1089 = 160），取同一个数字是为了吐字观感一致。
+   */
+  const STREAM_FRAME_MS = 160
+  /** 当前排队的帧定时器；null = 没有排队中的帧。 */
+  let flushTimer = null
   let flushScheduled = false
   let streamingPrefixEmitted = false  // 当前 assistant 内容块是否已输出 ● 前缀
   let assistantPrefixQueued = false    // ● 已排入 pendingText，等待 flush
@@ -1836,6 +1880,10 @@ async function main() {
   }
   // 直接 flush 当前 pendingText（不清流式状态）。用于兜底强制输出
   const forceFlushPending = () => {
+    // 必须取消排队的帧定时器：否则它稍后还会跑一次，把已经清空的 pendingText
+    // 再 flush 一遍（无害）—— 更糟的是它可能在调用方已经画完 prompt 之后才跑，
+    // 把光标又推走一次。
+    if (flushTimer) { try { clearTimeout(flushTimer) } catch {} flushTimer = null }
     flushScheduled = false
     const t = pendingText
     pendingText = ''
@@ -1867,10 +1915,24 @@ async function main() {
     // 判断都会因此恒为假 → 误清 thinking 正文行（叠字的直接来源）。
     rl.lastPrompt = ''
   }
+  /**
+   * 流式渲染的帧节流间隔（ms）。
+   *
+   * 【为什么不是 queueMicrotask】原实现每个 chunk 到了就立刻写一次 stdout。
+   * 模型吐字快时 500 字能有几十个 chunk，就是几十次 PTY 写入 ——
+   * Termux 里每次写都触发终端重绘，手机上表现为发烫、掉帧、光标闪。
+   *
+   * 【为什么是 160】官方 Ink 渲染层的 FRAME_MS（default-34.js:168 `num1089 = 160`）。
+   * 人眼对 160ms 以下的刷新间隔无感，但写入次数能少一个数量级。
+   * 取同一个数字是为了吐字观感跟官方一致。
+   *
+   * 【为什么不更长】超过 200ms 开始能看出「一顿一顿」地跳字。
+   */
   const scheduleFlush = () => {
     if (flushScheduled) return
     flushScheduled = true
-    queueMicrotask(() => {
+    const run = () => {
+      flushTimer = null
       const t = pendingText
       pendingText = ''
       flushScheduled = false
@@ -1886,7 +1948,10 @@ async function main() {
       anyOutputEmitted = true   // bug3: 正文已真实落地，后续工具行据此补空行
       invalidateRlScreen()
       if (t.endsWith('\n')) streamingActive = false
-    })
+    }
+    // 关键：定时器 unref，否则流结束后这个 160ms 的 timer 会把进程钉住不退出
+    flushTimer = setTimeout(run, STREAM_FRAME_MS)
+    if (typeof flushTimer.unref === 'function') flushTimer.unref()
   }
 
   // 工具/错误行走独立通道：先吐干净正文 buffer，再同步写 stdout。
@@ -2162,6 +2227,9 @@ async function main() {
     // 每个 turn 结束就把这一段发回 QQ（用户要求「按 turn 发」）。
     // 不这么切的话，一次 run 里十几个 turn 的正文会攒成一坨巨长消息。
     onTurnEnd: () => { try { qqBridge.flushTurn() } catch {} },
+    // 每条消息一产生就追加进 JSONL。这是「工具调用中途退出会丢数据」的根治点：
+    // 旧实现等到每轮结束才存，一次长工具调用期间进程挂了就整轮没了。
+    onMessageAppended: (msg) => appendMessage(msg),
     // 【每轮 API 响应后刷新状态条】
     //
     // agent 每收到一次 usage 就回调这里。不接的话状态条只在任务全部跑完
@@ -2795,7 +2863,7 @@ async function main() {
   // 落盘会缺字段（原来漏了 todos，崩溃时机不巧就会丢待办）
   const { tryResume } = setupAutoSession(agent, () => sessionId, sessionStore, {
     getTitle: () => sessionTitle,
-    getMetadata: () => ({ todos, incognito: incognitoMode }),
+    getMetadata: () => ({ todos, omitClaudeMd }),
   })
 
   // ─── 保活心跳（Termux 息屏挂机）────────────────────────────
@@ -2831,6 +2899,29 @@ async function main() {
   // 想开新对话只能手动 /new —— 与官方习惯相反。
   const isRestart = process.env.CCM_RESTART === '1'
   const resumed = isRestart ? tryResume() : null
+  // ── 恢复 worktree 隔离状态（Ctrl+X 重启后必须接着隔离）──
+  //
+  // 【为什么必须有】worktree 状态本来就会落盘（worktree-sessions.json），
+  // 但之前启动时**没人读它** —— 重启后 cwd 回主仓库、isolation 回 null，
+  // 而 worktree 目录和分支还留在磁盘上成了孤儿。
+  // 更危险的是：用户以为还在隔离区（会话历史里明明在），实际已经回到主
+  // checkout，接着的任何写入都直接落到主仓库，且没有任何拦截。
+  //
+  // 判据：worktree 目录还在才恢复。目录被手动删了就只提示、留在原地，
+  // 不能把一个不存在的路径设成 cwd（之后所有命令都会 ENOENT）。
+  const restoreWorktree = () => {
+    if (!agent) return
+    let st = null
+    try { st = getWorktreeState(sessionId) } catch { return }
+    if (!st || !st.worktreePath) return
+    if (!existsSync(st.worktreePath)) {
+      try { process.stderr.write(`${C.yellow}⚠ 上次的 worktree 已不存在：${st.worktreePath}\n  已留在当前目录，隔离未恢复。${C.reset}\n`) } catch {}
+      return
+    }
+    agent.cwd = st.worktreePath
+    agent.isolation = { root: st.worktreePath, parent: st.repoRoot, label: '本会话' }
+    try { process.stderr.write(`${C.dim}已恢复到 worktree：${st.worktreePath}（隔离生效中）${C.reset}\n`) } catch {}
+  }
   if (resumed) {
     // 恢复上次的 API prompt_tokens 真值：状态行优先用它，不再靠本地估算。
     // 估算对中文误差极大（曾把 47% 算成 138%），而这个是 API 实际返回的数字。
@@ -2841,12 +2932,15 @@ async function main() {
     // 恢复 sessionId 到原会话 ID，避免重启后 randomUUID 生成新 ID 导致旧会话被遗弃
     if (resumed.sessionId) sessionId = resumed.sessionId
     syncSessionCacheKey()   // 缓存键跟着会话走（Codex 同款行为）
-    incognitoMode = resumed.incognito === true
+    omitClaudeMd = resumed.omitClaudeMd === true
     // 恢复待办：原来 todos 只存不读，重启后待办常驻区一片空白，
     // 用户回到终端根本看不出任务做到哪、做没做完（这是他反复反馈的点）。
     if (Array.isArray(resumed.todos) && resumed.todos.length) {
       todos = resumed.todos
     }
+    // 恢复 worktree 隔离。放在 systemPrompt 赋值前：隔离会改 cwd，
+    // 而提示词里有 cwd/工作区信息。
+    restoreWorktree()
     agent.systemPrompt = getCurrentSystemPrompt()
     // 不打「已恢复上次会话 (N 条)」：全屏页面本身就说明起来了，
     // 会话内容/条数用 /context 或 /load 查，启动时报这些纯属噪音。
@@ -2854,6 +2948,23 @@ async function main() {
   }
   // 非重启（手动启动）→ 什么都不做：sessionId 是 817 行刚生成的随机值，
   // 缓存键也在 831 行同步过，天然就是一个干净的新对话。
+  //
+  // ── CLI --worktree：启动即进 worktree（对齐官方）──
+  // 放在这里是因为此刻 registry / agent 都已就绪（2144 行建 agent，
+  // 工具在 1471 附近注册）。走同一个 EnterWorktree 工具而不是另写一套，
+  // 保证「命令行进来」和「agent 自己调工具」走的是完全相同的代码路径 ——
+  // 包括围栏设置、状态落盘、分支命名。
+  if (cliWorktree !== null) {
+    // 显式 --worktree 时以命令行为准，不受上次残留状态影响
+    try {
+      const ent = registry.get('EnterWorktree')
+      const payload = cliWorktree ? { name: cliWorktree } : {}
+      const r = await ent.run(payload, { cwd: agent.cwd || process.cwd() })
+      process.stdout.write(`${C.dim}${r}${C.reset}\n`)
+    } catch (e) {
+      process.stderr.write(`${C.yellow}--worktree 失败：${e?.message || String(e)}${C.reset}\n`)
+    }
+  }
   //
   // ── 会话注册表（跨会话通信的地基，2026-10-20）──
   // 把本进程登记到 ~/.claude-code-mobile/peer-sessions/<pid>.json，
@@ -3156,8 +3267,8 @@ async function main() {
     todos: () => todos,
     contextFiles,
     formatContextFiles,
-    // incognitoMode 是 let，会被 /incognito 切换 —— 必须 getter
-    incognito: () => incognitoMode,
+    // omitClaudeMd 是 let，会被 /new nomemory 切换 —— 必须 getter
+    omitClaudeMd: () => omitClaudeMd,
     trace: { listTraces, readTrace, formatTraceList, formatTraceEvents, formatTraceReplay, TRACE_DIR },
     config,
     saveConfig,
@@ -3182,7 +3293,7 @@ async function main() {
     todos: () => todos,
 
     // ── /new /clear 需要的字段（2026-09-23 从 handleCommand 的 case 搬进模块）──
-    // sessionId / todos / incognitoMode 都是 let（会被 /new 改），必须 setter 回写。
+    // sessionId / todos / omitClaudeMd 都是 let（会被 /new 改），必须 setter 回写。
     // fsSession 是 let 且 start() 前为 null —— 传函数，让模块每次取值。
     newSessionId: () => randomUUID().slice(0, 8),
     setSessionId: (id) => {
@@ -3200,7 +3311,14 @@ async function main() {
       } catch {}
     },
     setTodos: (list) => { todos = list },
-    setIncognito: (on) => { incognitoMode = !!on },
+    setOmitClaudeMd: (on) => {
+      omitClaudeMd = !!on
+      // 【必须作废 base 段】buildSystemPrompt() 被包在 systemPromptSection('base')
+      // 里，那是**带缓存**的（resolveSectionsSync 命中就直接返回旧值）。
+      // 只改 omitClaudeMd 而不清缓存，getCurrentSystemPrompt() 拿回来的还是
+      // 上一份 —— 表现就是「/new nomemory 打了提示，但 CLAUDE.md 照样注入」。
+      try { invalidateSystemPromptSection('base') } catch {}
+    },
     fsSession: () => fsSession,
     getCurrentSystemPrompt: () => getCurrentSystemPrompt(),
     // setupAutoSession 在 2302 行才定义，这里是闭包内引用 —— 用函数包一层延迟取值
@@ -3231,8 +3349,7 @@ async function main() {
     sessionStore,
     sessionId: () => sessionId,
     todos: () => todos,
-    incognito: () => incognitoMode,
-    isProtectedPath,
+    omitClaudeMd: () => omitClaudeMd,
   })
 
   // 外部服务配置类（图库 key / MCP 服务器）。mcpClient 是活对象：
@@ -3287,7 +3404,7 @@ async function main() {
   // /mem —— 结构化记忆（跟管 CLAUDE.md 的 /memory 是两个命令）
   const memCommand = makeMemCommand({
     C,
-    incognito: () => incognitoMode,
+    omitClaudeMd: () => omitClaudeMd,
     getMemoryDir,
     listMemories,
     formatMemoryList,
@@ -3358,7 +3475,7 @@ async function main() {
       try { invalidateSystemPromptSection('base') } catch {}
       try { agent.systemPrompt = getCurrentSystemPrompt() } catch {}
     },
-    isIncognito: () => incognitoMode,
+    isOmitClaudeMd: () => omitClaudeMd,
     cwd: () => process.cwd(),
     mcpPath: MCP_PATH,
   })
@@ -3399,7 +3516,7 @@ async function main() {
     get api() { return api },
     getCurrentSystemPrompt,
     runSideQuestion,
-    incognitoMode: () => incognitoMode,
+    omitClaudeMd: () => omitClaudeMd,
     setSessionTitle: (t) => { sessionTitle = t },
     saveSession: () => saveSession(),
   })
@@ -3554,7 +3671,7 @@ ${prompt}`)
     get slashCommands() { return slashCommands },
     openOverlay,
     isNonInteractive,
-    incognitoMode: () => incognitoMode,
+    omitClaudeMd: () => omitClaudeMd,
     rl: () => rl,
     fsSession: () => fsSession,
   })
@@ -3663,19 +3780,8 @@ ${prompt}`)
       }
       case 'new': {
         // 官方 /clear 的别名（aliases: ["reset","new"]），与 /clear 等价。
-        return sessionCommands.new()
-      }
-      case 'incognito': {
-        saveSession()
-        const oldId = sessionId
-        sessionId = randomUUID().slice(0, 8)
-        syncSessionCacheKey()
-        sessionTitle = 'Incognito'
-        todos = []
-        incognitoMode = true
-        agent.clear()
-        agent.systemPrompt = getCurrentSystemPrompt()
-        return `当前对话已保存 (ID: ${oldId})。已开始 Incognito 隔离对话 (ID: ${sessionId})：不注入 CLAUDE.md，禁止读写 ${protectedProjectRoot}；全局 passive skills 继续注入。`
+        // /new nomemory 额外要求新会话不注入 CLAUDE.md。
+        return sessionCommands.new(args)
       }
       case 'exit': case 'quit':
         lspManager.shutdownAll().catch(() => {})
@@ -4115,7 +4221,6 @@ ${prompt}`)
           const text = Exporter.toText(agent.getHistory(), fmt)
           try {
             const r = await Exporter.copyToClipboard(text)
-            // 剪贴板不是文件，不受 incognito 的「禁写保护目录」限制 —— 它不落盘
             return `已复制到剪贴板（${fmt} · ${r.chars} 字符）`
           } catch (e) {
             return `导出到剪贴板失败：${e?.message || String(e)}`
@@ -4123,7 +4228,6 @@ ${prompt}`)
         }
 
         const file = rest[0] || `对话-${Date.now()}.md`
-        if (incognitoMode && isProtectedPath(file)) return 'Incognito 禁止写入 claude-code-mobile'
         Exporter.save(agent.getHistory(), file)
         return `已导出到 ${file}`
       }
@@ -4303,7 +4407,6 @@ ${prompt}`)
 
 
       case 'diff': {
-        if (incognitoMode) return 'Incognito 会话禁用 /diff'
         // --task / --last：只看本轮任务改过的文件，而不是整个仓库的历史改动
         if (args.includes('--task') || args.includes('--last')) {
           const files = taskState.resultCard().files
@@ -4321,7 +4424,6 @@ ${prompt}`)
       }
 
       case 'doctor':
-        if (incognitoMode) return 'Incognito 会话禁用 /doctor'
         return cmdDoctor(config, { sessionsDir: sessionStore.sessionsDir })
 
       // 侧问（官方 /btw）：共享上下文但不写回主历史、禁用全部工具、只跑一轮。
@@ -4376,7 +4478,7 @@ ${prompt}`)
           permissionMode: permManager?.getMode?.() || 'default',
           deepMode: deepMode?.enabled === true,
           planMode: planMode?.enabled === true,
-          incognito: incognitoMode,
+          omitClaudeMd,
           bgTasks: (() => {
             try { return listBackgroundTasks().filter(t => t.status === 'running').length } catch { return 0 }
           })(),
@@ -4719,7 +4821,6 @@ ${prompt}`)
         return sessionExtraCommands.x11(args)
 
       case 'hooks': {
-        if (incognitoMode) return 'Incognito 会话禁用 /hooks'
         // 事件清单以 hooks.mjs 文件头为准。SubagentStart/SubagentStop 从 2026-09
         // 起就有真实触发点（plan.mjs），但这里一直没列 —— 用户 /hooks 看不到，
         // 以为不支持。声明与实现必须同步，否则等于把可用能力藏起来。
@@ -4813,7 +4914,6 @@ ${prompt}`)
       // /stats 已归一化为 /usage 的别名（见 COMMAND_ALIASES），此 case 不可达。
 
       case 'memory': {
-        if (incognitoMode) return 'Incognito 会话禁用 /memory'
         // /memory append|init 改了 CLAUDE.md → base 段（含 CLAUDE.md）要重算。
         // 注意：Memory 工具（模型调用）走的是另一条路径，见 tools 注册处。
         try { invalidateSystemPromptSection('base') } catch {}
@@ -4835,7 +4935,6 @@ ${prompt}`)
 
       case 'retry':
         // 回到上一次 agent/run 报错前的历史，并把报错注入给 agent，让它带着错误上下文重跑
-        if (incognitoMode) return 'Incognito 会话禁用 /retry'
         if (!retryPoint || retryPoint.historyLen == null) return '没有可重试的报错点（本进程尚无 agent 报错）。\n用法: /retry'
         {
           const history = agent.getHistory()
@@ -4875,7 +4974,6 @@ ${prompt}`)
 
       case 'image': {
         // /image [路径|序号|list] [说明...]  发图给模型（OCR/视觉）
-        if (incognitoMode && args[0] && isProtectedPath(args[0].replace(/^['"]|['"]$/g, ''))) return 'Incognito 禁止读取 claude-code-mobile'
         // —— 无参数：帮助 + 顺带展示最新一张（用户可以直接 /image <说明> 发它）
         if (!args[0]) {
           const latest = findLatestImage()
@@ -5047,7 +5145,6 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
 
 
       case 'trash': {
-        if (incognitoMode) return 'Incognito 会话禁用 /trash'
         if (args[0] === 'clear') return clearTrash()
         if (args[0] === 'restore') return restoreTrash(args[1] || 0)
         return listTrash()
@@ -5071,6 +5168,28 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       case 'markdown':
         return markdownCommand.markdown(args)
 
+
+      case 'worktree': {
+        // /worktree [bgIsolation worktree|none | status]
+        // 对齐官方 settings 的 worktree.bgIsolation（num222-2.js:6275 附近）。
+        const sub = String(args[0] || '').trim().toLowerCase()
+        const val = String(args[1] || '').trim().toLowerCase()
+        if (sub === 'bgisolation' && (val === 'worktree' || val === 'none')) {
+          config.worktree = { ...(config.worktree || {}), bgIsolation: val }
+          saveConfig(config)
+          // 存盘后要重建工具实例才生效（SubAgentTool 构造时读一次）
+          if (subAgentTool) subAgentTool.bgIsolation = val
+          return `后台子 Agent 隔离模式已设为 ${val}\n`
+            + (val === 'worktree'
+              ? '  后台子 Agent 会在自己的 worktree 副本里跑，不直接改共享工作区；跑完无改动自动删、有改动保留。\n'
+              : '  后台子 Agent 可以直接改共享工作区（与用户并行编辑时有覆盖风险）。\n')
+        }
+        const cur = config.worktree?.bgIsolation || 'worktree'
+        return `后台子 Agent 隔离模式: ${cur}\n`
+          + `  /worktree bgIsolation worktree   在自己的 worktree 副本里跑（默认，安全）\n`
+          + `  /worktree bgIsolation none       直接改共享工作区（有覆盖风险）\n`
+          + (sub === 'bgisolation' ? `  无效取值「${val}」，只接受 worktree / none。\n` : '')
+      }
 
       case 'update':
         return await updateCommand.update(args)
@@ -6708,12 +6827,6 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
         imgPaths = [latest]
         if (!imgNote) imgNote = argStr
       }
-      if (incognitoMode && imgPaths.some(p => isProtectedPath(p))) {
-        emit(`${C.yellow}Incognito 禁止读取 claude-code-mobile${C.reset}\n`)
-        showPrompt()
-        if (fsSession) fsSession.flushRender()
-        return
-      }
       // 去重保序
       imgPaths = [...new Set(imgPaths)]
       // 改写成 @路径 [@路径...] [说明]；无说明就只发图，不补任何默认话术
@@ -6897,7 +7010,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
         activeSlashCommand = { name: String(name || '').toLowerCase(), startedAt: Date.now() }
         refreshActivityBoard()
         // 自定义 .claude/commands：展开 markdown 当作 user message 跑 agent
-        if (customCommands.has(name) && !['help','config','permissions','clear','incognito','exit','resume','load','save','delete','url','key','model','greeting'].includes(name)) {
+        if (customCommands.has(name) && !['help','config','permissions','clear','exit','resume','load','save','delete','url','key','model','greeting'].includes(name)) {
           const expanded = customCommands.expand(name, args.join(' '))
           emit(`${C.dim}[/${name} → 自定义命令]${C.reset}\n`)
           processing = false
@@ -7150,7 +7263,6 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
         try {
           const { refs } = extractAtRefs(input)
           if (refs.length > 0) {
-            if (incognitoMode && refs.some(isProtectedPath)) throw new Error('Incognito 禁止引用 claude-code-mobile')
             const { block, loaded, missing } = buildAtContext(refs, process.cwd())
             if (block) extras.push(block)
             if (loaded.length) emit(`${C.dim}[@引用] ${loaded.join(', ')}${C.reset}\n`)
@@ -7266,7 +7378,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       try {
         maybeExtractMemory(agent, api, {
           cwd: process.cwd(),
-          incognito: incognitoMode,
+          omitClaudeMd,
           logger: { log: (t) => process.stderr.write(`\n${C.dim}${t}${C.reset}\n`) },
         })
       } catch {}

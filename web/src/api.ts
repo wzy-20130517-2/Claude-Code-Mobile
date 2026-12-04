@@ -699,7 +699,8 @@ export async function sendMessage(
       onError?.(message)
       return
     }
-    const consumer = createSseConsumer(conversationId, signal)
+    const acceptedData = await accepted.json()
+    const consumer = createSseConsumer(acceptedData.sessionId || conversationId, signal)
     await consumer.open()
     await consumer.pump({ onText, onDone, onError, onThinking, onEvent, onToolEvent })
   } catch (error: any) {

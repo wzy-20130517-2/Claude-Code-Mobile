@@ -9,33 +9,68 @@ export function setupAutoSession(agent, getSessionId, sessionStore, options = {}
   const getTitle = options.getTitle || (() => null)
   const getMetadata = options.getMetadata || (() => ({}))
 
-  const buildData = () => ({
-    sessionId: typeof getSessionId === 'function' ? getSessionId() : getSessionId,
+  /** 只算元数据（不含 messages）—— 定时器和高频路径都用它，避免序列化整份历史。 */
+  const buildMeta = () => ({
     title: getTitle(),
     savedAt: new Date().toISOString(),
-    messages: agent.getHistory(),
     tokenUsage: agent.getTokenUsage(),
     // 同 index.mjs：存 API 真值，重启后免估算
     lastPromptTokens: agent.getLastPromptTokens?.() || 0,
     ...getMetadata(),
   })
 
-  // buildData() 会序列化整份历史，原来调两次（第一次只为取 sessionId），
-  // 历史长了白白多算一遍。现在只算一次。
+  /** 全量快照（只在真正需要重写整个文件时用）。 */
+  const buildData = () => ({
+    sessionId: typeof getSessionId === 'function' ? getSessionId() : getSessionId,
+    ...buildMeta(),
+    messages: agent.getHistory(),
+  })
+
+  /**
+   * 定时器做的事：**只更新元数据行，不重写消息流**。
+   *
+   * 【为什么改了】旧实现每 30 秒 JSON.stringify 整份历史再覆盖写。
+   * 600 条会话一次要 238ms —— 定时器卡顿、且写放大严重。
+   * 现在消息由 onMessageAppended 逐条追加（0.16ms/条），
+   * 定时器只负责把 title / token 用量 / 开关状态刷进首行。
+   *
+   * 文件还不存在（这个会话一条消息都还没有）就跳过后台写 ——
+   * 等第一条消息的 append 会自己建文件。
+   */
   const persist = () => {
     try {
-      const data = buildData()
-      sessionStore.save(data.sessionId, data)
+      const sid = typeof getSessionId === 'function' ? getSessionId() : getSessionId
+      if (!sid) return
+      if (!sessionStore.updateMeta(sid, buildMeta())) {
+        // 文件不存在：如果已经有历史就建一次，否则跳过
+        if (agent.getHistory().length > 0) sessionStore.save(sid, buildData())
+      }
     } catch {}
   }
 
-  // 自动保存定时器（兜底；正常路径是 index.mjs 每轮对话结束后立即 saveSession）
+  // 自动保存定时器：只刷元数据（消息已由 append 逐条落盘）
   const timer = setInterval(persist, saveInterval)
 
-  // 保存函数（同步，可在 exit 中安全调用）
+  /**
+   * 退出时的兜底保存 —— **这一次是全量的**。
+   *
+   * 为什么不像定时器那样只刷元数据：退出是最后一次机会，
+   * 万一 append 因为某种原因漏了（磁盘满、权限抖动），这里能补上。
+   * 而且退出只发生一次，238ms 的代价可以接受（用户已经按了退出）。
+   *
+   * 用 tryResume 之外的另一条路：直接 save，因为这里要的是
+   * 「磁盘上最终有一份完整历史」，不是「更新元数据」。
+   */
   const saveNow = () => {
     clearInterval(timer)
-    persist()
+    try {
+      const data = buildData()
+      if (Array.isArray(data.messages) && data.messages.length > 0) {
+        sessionStore.save(data.sessionId, data)
+      } else {
+        persist()
+      }
+    } catch {}
   }
 
   // 只在 exit 时保存，不单独处理 SIGINT/SIGTERM

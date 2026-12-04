@@ -12,7 +12,7 @@
 // 为什么不叫 /todos：/todos 已被轮内 TodoWrite 清单占用（cmd-queries.mjs）。
 //
 // 这三个都是零外层 let 写回 —— 纯读取 + 打印，是最容易拆的一类。
-// 相比之下 /resume 要写回 4 个外层 let（sessionId/sessionTitle/todos/incognitoMode），
+// 相比之下 /resume 要写回 4 个外层 let（sessionId/sessionTitle/todos/omitClaudeMd），
 // 拆出去要 4 个 setter 回调，ctx 比原码还长，所以留在 handleCommand 里。
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'

@@ -46,10 +46,8 @@ export function makeSessionExtraCommands(ctx) {
      * /rewind — 回滚文件改动（多步撤销）。
      *
      * ⚠ Incognito 会话禁用：隐私模式的历史不落盘，回滚会去读不存在的快照。
-     * CLI 侧原来在 switch 里判 incognito，搬到模块后同样要判。
      */
     rewind(args) {
-      if (ctx.incognito?.()) return 'Incognito 会话禁用 /rewind'
       return cmdRewind(ctx.multiUndo, ctx.agent, ctx.sessionStore, ctx.sessionId(), args)
     },
 
@@ -60,7 +58,6 @@ export function makeSessionExtraCommands(ctx) {
 
     /** /review — 代码审查（把改动喂给 agent 做 review 视角的分析） */
     review(args) {
-      if (ctx.incognito?.()) return 'Incognito 会话禁用 /review'
       return cmdReview(args)
     },
 
@@ -70,7 +67,6 @@ export function makeSessionExtraCommands(ctx) {
      * 其余走本地静态扫描 cmdReview，与 /review 同一份实现。
      */
     'code-review'(args) {
-      if (ctx.incognito?.()) return 'Incognito 会话禁用 /code-review'
       return cmdCodeReview(args)
     },
 

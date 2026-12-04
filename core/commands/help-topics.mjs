@@ -121,7 +121,7 @@ GitHub
 /branch [名称]     从当前对话创建分支
 /export [文件]     导出对话（.md/.html/.json）
                   /export --clipboard [格式] 复制到剪贴板（不落盘）
-/incognito        隔离对话：不加载 CLAUDE.md，禁写本项目
+/new nomemory    开新会话且不加载 CLAUDE.md（只影响该会话）
 /undo             撤销文件修改（支持跨文件）
                   注：CCM 的 /undo 是「立即撤销最近一次改动」，一步到位；
                   官方 /undo 是 /rewind 的别名（两步：列检查点 → 选一个）。

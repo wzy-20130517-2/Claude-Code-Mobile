@@ -148,7 +148,7 @@ export class EnterWorktreeTool extends Tool {
    *   getCwd()  取当前会话 cwd（必给）
    *   setCwd(p) 切换会话 cwd（必给；不给就只建不切，那没有意义）
    */
-  constructor({ getCwd, setCwd } = {}) {
+  constructor({ getCwd, setCwd, setIsolation } = {}) {
     super({
       name: 'EnterWorktree',
       description: [
@@ -205,6 +205,9 @@ export class EnterWorktreeTool extends Tool {
     })
     this.getCwd = getCwd || (() => process.cwd())
     this.setCwd = setCwd || null
+    // setIsolation(scope)：把「本会话被锁在哪个树」告诉 Agent，
+    // 之后 Tool.run() 会拒掉一切可能写到树外的调用（core/infra/isolation.mjs）。
+    this.setIsolation = setIsolation || null
   }
 
   async execute(input, ctx = {}) {
@@ -269,6 +272,7 @@ export class EnterWorktreeTool extends Tool {
     const state = { originalCwd: cwd, worktreePath: wtPath, worktreeBranch: branch, repoRoot }
     sessions.set(key, state)
     if (this.setCwd) this.setCwd(wtPath)
+    if (this.setIsolation) this.setIsolation({ root: wtPath, parent: repoRoot, label: '本会话' })
 
     return `已创建 worktree 并切换会话目录\n`
       + `  路径: ${wtPath}\n`
@@ -309,13 +313,14 @@ export class EnterWorktreeTool extends Tool {
     }
     sessions.set(key, state)
     if (this.setCwd) this.setCwd(target)
+    if (this.setIsolation) this.setIsolation({ root: target, parent: repoRoot, label: '本会话' })
     return `已切到已有 worktree：${target}\n原目录: ${state.originalCwd}\n`
       + `注意：这个 worktree 不是你创建的，ExitWorktree 只会切回原目录，不会删除它。`
   }
 }
 
 export class ExitWorktreeTool extends Tool {
-  constructor({ getCwd, setCwd } = {}) {
+  constructor({ getCwd, setCwd, setIsolation } = {}) {
     super({
       name: 'ExitWorktree',
       description: [
@@ -368,6 +373,8 @@ export class ExitWorktreeTool extends Tool {
     })
     this.getCwd = getCwd || (() => process.cwd())
     this.setCwd = setCwd || null
+    // 退出 worktree → 解除围栏（否则后续所有写都会被判越界）。
+    this.setIsolation = setIsolation || null
   }
 
   async execute(input, ctx = {}) {
@@ -434,6 +441,7 @@ export class ExitWorktreeTool extends Tool {
       fallbackNote = `\n原目录已不存在（${originalCwd}），退回到 ${restored}`
     }
     if (this.setCwd) this.setCwd(restored)
+    if (this.setIsolation) this.setIsolation(null)
 
     return `已退出 worktree 会话\n`
       + `  原目录: ${restored}\n`
@@ -446,4 +454,75 @@ export class ExitWorktreeTool extends Tool {
 /** 供 index.mjs / engine-setup 直接取状态（如 /status 显示当前 worktree）。 */
 export function getWorktreeState(sessionId) {
   return sessions.get(stateKey(sessionId))
+}
+
+// ── 子 Agent 的一次性 worktree（对齐官方 Agent 工具的 isolation:"worktree"）──
+//
+// 【与 EnterWorktree 的区别】
+//   EnterWorktree  → 把**当前会话**搬进 worktree，长期存在，要手动 ExitWorktree。
+//   这里（createAgentWorktree）→ 给**子 agent** 一个用完即弃的副本，
+//   跑完自动决定删不删，主会话完全无感。
+//
+// 【为什么必须有】多个 subagent 并行改同一批文件时，它们共享同一个 cwd /
+// 同一个工作区，后写的会静默覆盖先写的 —— 不报错、极难查。
+// 各给一个副本就从根上消除了这个冲突。
+
+/**
+ * 给子 agent 建一次性 worktree。
+ *
+ * @param {string} baseCwd 基于哪个目录（通常是主会话 cwd）
+ * @param {string} label   用于命名，通常是 agent 名
+ * @returns {{ok:true, path:string, branch:string, repoRoot:string} | {ok:false, reason:string}}
+ */
+export function createAgentWorktree(baseCwd, label = 'agent', startPoint = 'HEAD') {
+  const repoRoot = repoRootOf(baseCwd)
+  if (!repoRoot) {
+    return { ok: false, reason: `当前目录不在 git 仓库里（${baseCwd}），无法为子 Agent 创建隔离 worktree。` }
+  }
+  // 名字里带上 agent label 便于人工辨认，但必须先把非法字符洗掉
+  const safeLabel = String(label || 'agent').replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 32) || 'agent'
+  const name = `agent-${safeLabel}-${Math.random().toString(16).slice(2, 8)}`
+  const wtPath = join(repoRoot, '.claude', 'worktrees', name)
+
+  try { mkdirSync(join(repoRoot, '.claude', 'worktrees'), { recursive: true }) } catch {}
+
+  // 基线用当前 HEAD（不是 origin/默认分支）——
+  // 子 agent 要接着主会话手里的活干，而不是从远端干净起点重来。
+  const base = git(baseCwd, ['rev-parse', '--verify', `${startPoint}^{commit}`])
+  if (!base.ok) return { ok: false, reason: `无法解析 worktree 基线：${base.stderr || base.stdout}` }
+  const baseCommit = base.stdout.trim()
+  const add = git(repoRoot, ['worktree', 'add', '--detach', wtPath, baseCommit])
+  if (!add.ok) {
+    return { ok: false, reason: `创建 worktree 失败：${add.stderr || add.stdout || '(无输出)'}` }
+  }
+  return { ok: true, path: wtPath, branch: '(detached)', repoRoot, baseCommit }
+}
+
+/**
+ * 收尾：没改动就删，有改动就留着。
+ *
+ * @returns {{removed:boolean, dirty:string[], kept:boolean, note:string}}
+ */
+export function cleanupAgentWorktree(repoRoot, wtPath, baseCommit) {
+  if (!existsSync(wtPath)) {
+    return { removed: true, dirty: [], kept: false, note: 'worktree 已不存在' }
+  }
+  const st = git(wtPath, ['status', '--porcelain', '--untracked-files=all'])
+  const head = git(wtPath, ['rev-parse', 'HEAD'])
+  const dirty = st.ok ? st.stdout.split('\n').map(s => s.trim()).filter(Boolean) : []
+  if (!st.ok || !head.ok || !baseCommit) {
+    return { removed: false, dirty, kept: true, note: `worktree 状态无法确认，已保留：${wtPath}` }
+  }
+  if (head.stdout.trim() !== baseCommit) dirty.push('HEAD 已偏离创建基线')
+  if (dirty.length > 0) {
+    return {
+      removed: false, dirty, kept: true,
+      note: `worktree 有 ${dirty.length} 处改动，已保留：${wtPath}`,
+    }
+  }
+  const rm = git(repoRoot, ['worktree', 'remove', wtPath])
+  if (!rm.ok) {
+    return { removed: false, dirty, kept: true, note: `worktree 清理失败，已保留：${wtPath}（${rm.stderr || rm.stdout}）` }
+  }
+  return { removed: true, dirty: [], kept: false, note: `worktree 无改动，已自动清理：${wtPath}` }
 }

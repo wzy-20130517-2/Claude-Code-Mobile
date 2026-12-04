@@ -11,6 +11,14 @@ import { optionTable, parseOptions, WRAPPER_SCAN } from './options.mjs';
 import { commandBasename } from './word.mjs';
 
 const WRAPPERS = {
+  command: optionTable('-p -v -V'),
+  exec: optionTable('-c -l', '-a'),
+  nohup: optionTable(''),
+  nice: optionTable('', '-n --adjustment'),
+  ionice: optionTable('-t --ignore', '-c --class -n --classdata -p --pid -P --pgid -u --uid'),
+  stdbuf: optionTable('', '-i --input -o --output -e --error'),
+  setsid: optionTable('-c --ctty -f --fork -w --wait'),
+  doas: optionTable('-L -n -s', '-C -u'),
   env: optionTable("-i --ignore-environment -0 --null -v --debug", "-u --unset -C --chdir"),
   time: optionTable(
     "-a --append -p --portability -v --verbose -q --quiet",
@@ -31,6 +39,7 @@ export function unwrapCommand(input, windows) {
     // wrapper 的未知选项决定真实命令从哪个词开始，猜不出只能整体放弃。
     const parsed = parseOptions(words.slice(1), WRAPPERS[name], WRAPPER_SCAN);
     if (parsed.unsupported) return undefined;
+    if (name === 'command' && parsed.flags.some(flag => flag === '-v' || flag === '-V')) return words;
     words = parsed.operands;
     if (name === "env" || name === "sudo") {
       while (words[0] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0].value)) words = words.slice(1);

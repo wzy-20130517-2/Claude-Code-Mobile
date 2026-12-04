@@ -1,6 +1,6 @@
 {
   "name": "claude-code-mobile",
-  "version": "0.8.281",
+  "version": "0.8.291",
   "private": true,
   "type": "module",
   "scripts": {

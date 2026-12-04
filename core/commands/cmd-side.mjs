@@ -4,7 +4,7 @@
 // /btw     顺嘴问一句（不占后续上下文）
 // /summary 让模型给这段对话起个标题
 //
-// 【incognitoMode 用 getter】它是 index.mjs 的 let，/incognito 会切。
+// 【omitClaudeMd 用 getter】它是 index.mjs 的 let，/new nomemory 会切。
 // /summary 在隐身下禁用 —— 它会把标题写进会话存档，隐身会话不该留痕。
 // sessionTitle 是 let 且要写回，所以用 setSessionTitle 回调（同第四批 /rename）。
 
@@ -18,7 +18,7 @@ import { renderMarkdown } from '../ui/markdown.mjs'
  *   api                       API 实例（getter，/config 会换）
  *   getCurrentSystemPrompt    取当前系统提示词
  *   runSideQuestion           core/side-question.mjs
- *   incognitoMode             () => 是否隐身
+ *   omitClaudeMd              () => 是否不加载 CLAUDE.md
  *   setSessionTitle           (t) => void 写回 index.mjs 的 let
  *   saveSession               保存会话
  */
@@ -54,7 +54,6 @@ export function makeSideCommands(ctx) {
     },
 
     async summary(args) {
-        if (ctx.incognitoMode()) return 'Incognito 会话禁用 /summary'
         const hist = ctx.agent?.getHistory?.() || []
         if (hist.length < 2) return '对话内容太少，还不需要摘要'
         try {

@@ -403,7 +403,7 @@ export function cmdDoctor(config, extras = {}) {
   try {
     const sessDir = extras.sessionsDir || join(homedir(), '.claude-code-mobile', 'sessions')
     if (existsSync(sessDir)) {
-      const files = readdirSync(sessDir).filter(f => f.endsWith('.json'))
+      const files = readdirSync(sessDir).filter(f => f.endsWith('.jsonl'))
       ok(`sessions/ 目录 (${files.length} 个会话)`)
     } else info('sessions/ 目录不存在')
   } catch {}
@@ -715,6 +715,7 @@ export function cmdBranch(sessionStore, sessionId, agent, todos, args) {
   // 复制当前会话状态
   const newId = randomBytes(8).toString('hex')
   const data = {
+    ...sessionStore.load(sessionId),
     sessionId: newId,
     title: branchName,
     messages: agent.getHistory(),
@@ -1806,7 +1807,7 @@ export function cmdReview(args) {
   try {
     const sessionsDir = join(DATA_DIR, 'sessions')
     if (existsSync(sessionsDir)) {
-      const sess = readdirSync(sessionsDir).filter(f => f.endsWith('.json'))
+      const sess = readdirSync(sessionsDir).filter(f => f.endsWith('.jsonl'))
       if (sess.length > 10) lines.push(`! sessions 目录有 ${sess.length} 个会话文件 — 考虑清理`)
       else lines.push(`✓ sessions 目录干净 (${sess.length})`)
     }

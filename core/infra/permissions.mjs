@@ -3,6 +3,7 @@ import { readFileSync, existsSync, statSync } from 'node:fs'
 import { atomicWrite } from './atomic.mjs'
 import { resolveConfigPath } from './paths.mjs'
 import { classifyBashCommand } from '../permission/bash-readonly.mjs'
+import { classifyBashDanger } from '../permission/bash-danger.mjs'
 
 // 【2026-10-03】原为相对路径（相对 cwd）→ 读写源码目录里的配置。
 // 用户要求配置属用户数据，统一放 ~/.claude-code-mobile/（见 core/paths.mjs）。
@@ -85,9 +86,10 @@ export class PermissionManager {
    * @param {object} [input] 工具入参 —— **必须传**：破坏性判定是看参数的
    *   （ExitWorktree 只有 action=remove 才破坏，其它 action 只是切目录）
    * @param {object} [tool] 工具实例（可选）。传了才能读它的 isDestructive
+   * @param {string} [cwd] 当前工作目录（可选）。危险判定的「当前目录」以它为准
    * @returns {{ allowed: boolean, reason?: string, needAsk?: boolean }}
    */
-  resolve(toolName, input = {}, tool = null) {
+  resolve(toolName, input = {}, tool = null, cwd = null) {
     // 0) plan 模式的 Bash 只读约束 **先于显式规则** —— 这是硬约束，不是偏好。
     //
     // 【2026-10-11 为什么提到规则前面】原来 plan 的 Bash 检查在规则之后，
@@ -106,11 +108,36 @@ export class PermissionManager {
       }
     }
 
-    // 1) 显式规则次高优先
+    // 1) 显式 deny 最高优先 —— 任何模式（含 bypass）都生效。
     const rules = this.loadRules()
     if (rules.deny.includes(toolName)) {
       return { allowed: false, reason: `permissions.json deny: ${toolName}` }
     }
+
+    // 2) bypassPermissions：彻底不管。危险判定也在这里 return 之后，
+    //    所以 bypass 下 rm -rf / 不会被拦 —— 这是明确要求的口径，
+    //    不能让「自动化里保险一点」这种理由把它悄悄加回来。
+    if (this.mode === 'bypassPermissions') {
+      return { allowed: true }
+    }
+
+    // 2.5) 危险命令拦截（default / acceptEdits / dontAsk / plan）。
+    //
+    // 【与上面 plan 只读约束的区别】只读约束问「改不改」，危险判定问「坏了修不修得回来」。
+    // 非只读 ≠ 危险：echo x > a.txt / npm install / rm -rf node_modules 全都不只读，
+    // 但都是正常干活。这里只认 rm -rf /、dd 写块设备、mkfs、fork 炸弹这类
+    // **重装系统才能恢复**的破坏（判定细节见 bash-danger.mjs）。
+    //
+    // 【为什么必须排在 rules.allow 之前】allow:["Bash"] 是很常见的配置
+    // （用户不想每次跑命令都被拦），要是危险判定排在它后面就形同虚设 ——
+    // plan 只读约束当初就是栽在这个顺序上（见第 0 步注释）。
+    if (toolName === 'Bash') {
+      const d = classifyBashDanger(String(input.command || ''), cwd)
+      if (d.dangerous) {
+        return { allowed: false, reason: `危险命令已拦截：${d.reason}` }
+      }
+    }
+
     if (rules.allow.includes(toolName)) {
       return { allowed: true }
     }
@@ -118,10 +145,7 @@ export class PermissionManager {
       return { allowed: false, needAsk: true, reason: `permissions.json ask: ${toolName}` }
     }
 
-    // 2) 模式
-    if (this.mode === 'bypassPermissions') {
-      return { allowed: true }
-    }
+    // 3) 模式
 
     if (this.mode === 'plan') {
       if (PLAN_ALLOWED.has(toolName)) {

@@ -130,7 +130,7 @@ function looksLikeCompleteJson(s) {
 }
 
 export class Agent {
-  constructor({ api, visionApi = null, systemPrompt, tools, maxTurns = NORMAL_MAX_TURNS, onText, onReasoning, onToolUse, onToolArgsPreview, onToolProgress, onToolResult, onError, onPermissionRequest, onTodoUpdate, onUsage, onTurnEnd, onTurnLimitApproaching, onAutoContinue, beforeToolCall = null, beforeApiRequest = null, logger, undoStore, useStream, pullSteering, traceEnabled = true, traceDir = null, traceParentRunId = null, streamWatchdogMs = 300000, cwd = null, sessionId = null, effortOverride = null }) {
+  constructor({ api, visionApi = null, systemPrompt, tools, maxTurns = NORMAL_MAX_TURNS, onText, onReasoning, onToolUse, onToolArgsPreview, onToolProgress, onToolResult, onError, onPermissionRequest, onTodoUpdate, onUsage, onTurnEnd, onMessageAppended, onTurnLimitApproaching, onAutoContinue, beforeToolCall = null, beforeApiRequest = null, logger, undoStore, useStream, pullSteering, traceEnabled = true, traceDir = null, traceParentRunId = null, streamWatchdogMs = 300000, cwd = null, sessionId = null, effortOverride = null }) {
     this.api = api
     // 思考强度覆盖（子 Agent 专用）：null = 沿用 api 层的全局 /effort 设置。
     // 由 SubAgentTool 的 effort 参数（lower/higher）换算成具体档位后写进来。
@@ -177,6 +177,19 @@ export class Agent {
     this.onAutoContinue = onAutoContinue || null
     // 每个 turn 结束时触发：(turnCount)。QQ 桥用它按 turn 分条发送回复。
     this.onTurnEnd = onTurnEnd || null
+    /**
+     * 消息入库回调：每往 this.messages 追加一条就调一次。
+     *
+     * 【为什么需要】会话落盘原来是「每轮结束 + 30 秒定时器」两个时点，
+     * 一次工具调用可能跑几分钟（长 Bash、子 Agent），这期间进程一挂整轮全丢。
+     * 有了这个回调，上层就能把每条消息立刻追加进 JSONL（0.16ms，跟历史长度无关）。
+     *
+     * 【为什么不逐个改 this.messages.push】全文件 23 处 push，大部分是内部
+     * 补丁消息（空响应重试、轮数提醒、vision 降级提示）。逐处改既容易漏，
+     * 也会把「哪些该持久化」的判断散到 23 个地方。改成主动调用 _pushMessage
+     * 只在**真正进对话流**的地方（用户输入、模型回复、工具结果）用。
+     */
+    this.onMessageAppended = onMessageAppended || null
     // pullSteering: () => string[] — Web mid-turn steering。
     // 2026-09-28：没传时用**内部队列**兜底 —— 这样 pushSteering() 对任何
     // Agent 实例都可用（resumeSubagent 给运行中的子 Agent 追加指令靠它，
@@ -225,6 +238,13 @@ export class Agent {
     this.undoStore = undoStore || null  // 可选：用于 group 撤销
     this.cwd = cwd || null
     this.sessionId = sessionId
+    /**
+     * 隔离围栏：{ root, parent?, label? } 或 null。
+     * 由 EnterWorktree（主会话）、Agent isolation:"worktree"（子 agent）
+     * 或 bgIsolation=worktree（后台会话）设置。设了之后 Tool.run() 会拒绝
+     * 一切可能写到 root 之外的调用 —— 见 core/infra/isolation.mjs。
+     */
+    this.isolation = null
     // useStream: true/false/function。function 时每轮调用，支持热切换
     this.useStream = useStream !== undefined ? useStream : true
     this.logger = logger || console
@@ -329,7 +349,7 @@ export class Agent {
   }
 
   async _run(initialMessage, { signal, hidden = false, _autoContinue = false } = {}) {
-    this.messages.push({ role: 'user', content: initialMessage, ...(hidden ? { hidden: true } : {}) })
+    this._pushMessage({ role: 'user', content: initialMessage, ...(hidden ? { hidden: true } : {}) })
     this.turnCount = 0
     // 指标按「一次 run」为单位重置 —— 状态条显示的是本次任务的耗时构成，
     // 跨 run 累加会越看越糊涂（上一个任务的时间混进来）。
@@ -765,7 +785,10 @@ export class Agent {
         throw emptyErr
       }
       this._emptyRetries = 0
-      this.messages.push(assistantMessage)
+      // 模型回复（可能带 tool_use 块）→ 立即落盘。
+      // 工具调用就是在这里跟消息一起写进去的，所以「工具跑到一半进程挂了」
+      // 时，至少这条带 tool_use 的 assistant 消息已经在磁盘上。
+      this._pushMessage(assistantMessage)
 
       // max_output_tokens 恢复：注入"继续"消息重试，最多 3 次
       if (am.finishReason === 'length' && am.content.length > 0) {
@@ -946,8 +969,9 @@ export class Agent {
         }
         return r
       })
-      this.messages.push({ role: 'user', content: cleaned })
-      for (const vf of visionFollowups) this.messages.push(vf)
+      // 用户输入 + 工具结果（两者都通过这条 user 消息进历史）→ 立即落盘
+      this._pushMessage({ role: 'user', content: cleaned })
+      for (const vf of visionFollowups) this._pushMessage(vf)
 
       // 一个 turn 结束（响应 + 工具都跑完，即将进入下一轮）。
       // QQ 桥用它做「按 turn 发一条」：不这么切的话，一次 run 里十几个 turn
@@ -1445,6 +1469,9 @@ export class Agent {
       // Read/Grep 瞬间返回，调了反而闪。
       const runP = tool.run(block.input, {
         signal: toolAbort.signal, cwd: this.cwd, workspacePath: this.cwd, sessionId: this.sessionId,
+        // 隔离围栏：只有设了这个，Tool.run() 才会校验「这次调用会不会跑到 worktree 外」。
+        // null / undefined = 本会话没隔离，走原来的自由路径（零开销）。
+        isolation: this.isolation || null,
         // opts.replace = true 表示「这次内容替换上次」而不是追加，
         // 用于倒计时/进度百分比这类原地刷新的场景（见 SleepTool）。
         // 不传则沿用默认的追加语义（Bash 输出必须累积）。
@@ -2426,6 +2453,22 @@ export class Agent {
    * 以后新增改历史的命令也不会漏。估算用 4 字符 ≈ 1 token（与
    * CompactService 同口径），下次真实请求成功后会被准确值替换。
    */
+  /**
+   * 往历史追加一条消息，**并通知上层立即落盘**。
+   *
+   * 只给「真正进对话流」的消息用：用户输入、模型回复、工具结果。
+   * 内部补丁（空响应重试提示、轮数提醒等）仍走裸 push —— 它们丢了不影响
+   * 对话可读性，而且高频调用回调会放大落盘次数。
+   *
+   * 回调异常绝不能打断对话：落盘失败是「少存一条」，抛出去是「对话崩了」，
+   * 后者严重得多。
+   */
+  _pushMessage(msg) {
+    this.messages.push(msg)
+    try { this.onMessageAppended?.(msg, this.messages.length - 1) } catch {}
+    return msg
+  }
+
   setHistory(m) {
     this.messages = Array.isArray(m) ? m : []
     try {

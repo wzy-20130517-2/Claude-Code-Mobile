@@ -3,8 +3,11 @@
 // 备份文件名: ♻原名.时间戳.hash前6位
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync, copyFileSync, statSync } from 'node:fs'
 import { join, basename, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { DATA_DIR } from '../infra/paths.mjs'
+import { analyzeBashCommand } from '../permission/bash-ast/parser.mjs'
+import { unwrapCommand } from '../permission/bash-ast/wrappers.mjs'
 
 // 【2026-10-03】原来是相对路径 '.claude-code-mobile/trash' ——
 // 相对 **cwd**，而 CLI 启动时 cwd 是项目目录，回收站就落在源码里（448MB）。
@@ -151,22 +154,119 @@ export function backupBeforeOverwrite(filePath, newContent, desc = '') {
   return trashPath
 }
 
-// Bash rm 拦截：备份要删的文件
+/**
+ * Bash rm 拦截：删除前把要删的文件备份进回收站。
+ *
+ * 【为什么用 AST 而不是 split】旧实现是 `command.split(/\s+/)` 再找字面量 `rm`。
+ * 实测有四个错误（2026-11-07 逐条验证）：
+ *   1. `rm "my file.txt"` —— 带空格的文件名被拆成两个词，路径拼错，**漏备份**
+ *   2. `echo "rm b.txt"`  —— 字符串里出现 rm 就当命令，**误备份**
+ *   3. `git rm a.txt`     —— git 自己的 rm，工作区文件不会消失，**误备份**
+ *   4. `rm -- -weird.txt` —— `--` 之后的 `-weird.txt` 是文件名却被当 flag 跳过，**漏备份**
+ * 还有 `rm -rf dir`（目录完全没处理）、`find -delete` / `xargs rm`（完全没覆盖）。
+ *
+ * AST 解析能直接拿到：真正的命令名、引号还原后的 argv、`--` 分隔符位置。
+ * 解析失败时**退回旧的正则路径**——宁可多备份，不能因为语法不认就漏删。
+ */
 export function maybeBackupRm(command, cwd) {
-  if (!/\brm\b/.test(command)) return { command, backed: [] }
+  let base = cwd || process.cwd()
+  let previous = base
+  const directories = []
+  // 快速排除：连 rm 字样都没有就不用解析（绝大多数命令走这条，零开销）
+  if (!/\brm\b/.test(command) && !/-delete\b/.test(command)) return { command, backed: [] }
+
+  let analysis
+  try { analysis = analyzeBashCommand(command) } catch { analysis = null }
+
+  // 解析不出来（语法太怪 / 超长）：退回旧行为，只处理最明显的 `rm x`
+  if (!analysis || analysis.hasParseErrors) {
+    return legacyBackupRm(command, base)
+  }
+
+  const backed = []
+  const seen = new Set()   // 同一条命令里重复删同一文件，只备份一次
+
+  /** 备份一个路径（相对 base 解析），成功则记进结果。 */
+  const backupOne = (raw, displayAs) => {
+    if (typeof raw !== 'string' || !raw) return
+    const abs = resolve(base, raw)
+    if (seen.has(abs)) return
+    if (!existsSync(abs)) return
+    let st
+    try { st = statSync(abs) } catch { return }
+    if (!st.isFile()) return       // 目录不备份：递归拷整棵树代价太大，且 rm -rf 目录本就该谨慎
+    seen.add(abs)
+    const p = backupToTrash(abs)
+    if (p) backed.push(`${displayAs || raw} → ${p}`)
+  }
+
+  for (const cmd of (analysis.commands || [])) {
+    const words = unwrapCommand(cmd.words || [], false)
+    const argv = words?.map(word => word.value) || []
+    if (argv.length === 0) continue
+    const name = basename(String(argv[0]))
+    if (name === 'cd' || name === 'pushd' || name === 'popd') {
+      const args = argv.slice(1).filter(arg => !['--', '-L', '-P'].includes(arg))
+      let target = name === 'popd' ? directories.pop() : args[0] === '-' ? previous : args[0] || homedir()
+      if (target === '~') target = homedir()
+      else if (target?.startsWith('~/')) target = resolve(homedir(), target.slice(2))
+      if (target && !cmd.hasDynamicWords) {
+        if (name === 'pushd') directories.push(base)
+        previous = base
+        base = resolve(base, target)
+      }
+      continue
+    }
+    // 只认命令名是 rm 的（`git rm` / `echo rm` 都不算 —— 那是字符串或 git 语义）
+    if (name !== 'rm') {
+      // find ... -delete 也要备份（旧实现完全没覆盖）
+      if (name === 'find' && argv.includes('-delete')) {
+        for (let i = 1; i < argv.length; i++) {
+          const a = argv[i]
+          if (a.startsWith('-')) continue
+          // find 的目标是搜索起点，不是待删文件；真正的删除目标无法静态得知。
+          // 这里只备份「看起来是具体文件」的起点参数，目录交给用户自己判断。
+          backupOne(a)
+          break
+        }
+      }
+      continue
+    }
+
+    // 遍历 rm 的参数，处理 `--` 分隔符
+    let sawDashDash = false
+    for (let i = 1; i < argv.length; i++) {
+      const arg = String(argv[i])
+      if (!sawDashDash && arg === '--') { sawDashDash = true; continue }
+      // `--` 之前的 -开头 是真 flag；之后的一律是文件名
+      if (!sawDashDash && arg.startsWith('-')) continue
+      backupOne(arg)
+    }
+  }
+
+  return { command, backed }
+}
+
+/**
+ * 旧实现（正则 + split），只在 AST 解析失败时兜底。
+ * 保留它是因为「备份漏了」比「备份多了」严重得多 —— 语法怪到解析不了时，
+ * 宁可退回这个粗糙版本也别一个都不备。
+ */
+function legacyBackupRm(command, cwd) {
   const parts = command.split(/\s+/)
   const rmIdx = parts.findIndex(p => p === 'rm')
   if (rmIdx === -1) return { command, backed: [] }
-
   const backed = []
   for (let i = rmIdx + 1; i < parts.length; i++) {
     const arg = parts[i]
-    if (arg.startsWith('-')) continue  // flag
-    const filePath = arg.startsWith('/') ? arg : join(cwd || process.cwd(), arg)
-    if (existsSync(filePath) && statSync(filePath).isFile()) {
-      const backedPath = backupToTrash(filePath)
-      if (backedPath) backed.push(`${arg} → ${backedPath}`)
-    }
+    if (arg.startsWith('-')) continue
+    const filePath = arg.startsWith('/') ? arg : join(cwd, arg)
+    try {
+      if (existsSync(filePath) && statSync(filePath).isFile()) {
+        const backedPath = backupToTrash(filePath)
+        if (backedPath) backed.push(`${arg} → ${backedPath}`)
+      }
+    } catch {}
   }
   return { command, backed }
 }

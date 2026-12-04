@@ -13,7 +13,7 @@ import { MEMORY_TYPES } from '../infra/memdir.mjs'
 /**
  * @param {object} ctx
  *   C                     颜色表
- *   incognito             () => 是否隐身会话（隐身下禁用，不往磁盘写记忆）
+ *   omitClaudeMd          () => 是否不加载 CLAUDE.md（不影响 /mem）
  *   getMemoryDir          () => 记忆目录
  *   listMemories / formatMemoryList / findRelevantMemories
  *   saveMemory / deleteMemory
@@ -21,7 +21,6 @@ import { MEMORY_TYPES } from '../infra/memdir.mjs'
 export function makeMemCommand(ctx) {
   return {
     mem(args) {
-        if (ctx.incognito()) return 'Incognito 会话禁用 /mem'
         const sub = String(args[0] || 'list').toLowerCase()
         const dir = ctx.getMemoryDir()
 

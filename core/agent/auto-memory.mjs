@@ -67,13 +67,12 @@ function messagesToText(messages) {
  * 每轮结束后调用一次。
  * @param {Agent} agent 主 agent（读历史增量）
  * @param {ApiClient} api 复用主 API 客户端
- * @param {object} opts { cwd, memoryFile, logger, incognito }
+ * @param {object} opts { cwd, memoryFile, logger }
  */
 export async function maybeExtractMemory(agent, api, opts = {}) {
   const st = loadState()
   if (st.enabled === false) return
   if (st.running) return                       // 并发放门外
-  if (opts.incognito) return                   // 隔离会话不记
   if (mainWroteMemoryThisRun) {                // 主 agent 自己写过了 → 不重复
     mainWroteMemoryThisRun = false
     // 仍然推进 cursor，否则这段历史下轮又爆增量

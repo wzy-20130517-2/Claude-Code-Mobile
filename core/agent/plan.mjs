@@ -9,6 +9,7 @@ import {
   gcTerminalTasks,
 } from './bg-tasks.mjs'
 import { listCronTasks } from '../infra/cron.mjs'
+import { createAgentWorktree, cleanupAgentWorktree } from '../tools/tools-worktree.mjs'
 
 // re-export 方便 index 从 plan.mjs 统一引入
 export { getBackgroundTaskStatus, listBackgroundTasks, killBackgroundTask, gcTerminalTasks }
@@ -585,6 +586,26 @@ export function listKeptAgents() {
 
 export function getKeptAgent(name) { return keptAgents.get(name) || null }
 
+function prepareAgentWorktree(agent) {
+  const state = agent._agentWorktree
+  if (!state?.removed) return
+  const next = createAgentWorktree(state.repoRoot, state.label, state.baseCommit)
+  if (!next.ok) throw new Error(next.reason)
+  agent._agentWorktree = { ...state, ...next, removed: false }
+  agent.cwd = next.path
+  agent.isolation = { ...agent.isolation, root: next.path }
+}
+
+function finishAgentWorktree(agent) {
+  const state = agent?._agentWorktree
+  if (!state) return {}
+  let result
+  try { result = cleanupAgentWorktree(state.repoRoot, state.path, state.baseCommit) }
+  catch (e) { result = { removed: false, kept: true, note: `worktree 清理失败，已保留：${state.path}（${e.message}）` } }
+  state.removed = result.removed
+  return { worktree: state.path, worktree_state: result.note }
+}
+
 /**
  * 唤醒一个已跑完的子 Agent，把 text 作为新的 user 消息喂进它原有上下文继续跑。
  * 返回 null 表示没有这个 agent（调用方应提示可用名单）。
@@ -643,7 +664,14 @@ export async function resumeSubagent(name, text, { signal = null, maxTurns = nul
     ;(async () => {
       try {
         if (maxTurns) agent.maxTurns = maxTurns
-        const result = await agent.run(text, { signal: task.abortController.signal })
+        let result
+        try {
+          prepareAgentWorktree(agent)
+          result = await agent.run(text, { signal: task.abortController.signal })
+        } finally {
+          const state = finishAgentWorktree(agent)
+          if (state.worktree) task.appendOutput(JSON.stringify(state))
+        }
         entry.lastRunAt = Date.now()
         if (!task.isTerminal()) {
           task.appendOutput(typeof result === 'string' ? result : JSON.stringify(result, null, 2))
@@ -668,25 +696,31 @@ export async function resumeSubagent(name, text, { signal = null, maxTurns = nul
 
   runningSubagents++
   const startTime = Date.now()
+  let worktreeState = {}
   try {
     if (maxTurns) agent.maxTurns = maxTurns
-    const result = await agent.run(text, { signal })
+    let result
+    try {
+      prepareAgentWorktree(agent)
+      result = await agent.run(text, { signal })
+    } finally { worktreeState = finishAgentWorktree(agent) }
     entry.lastRunAt = Date.now()
     return {
       ok: true, resumed: true, name, type: entry.type,
       result,
       duration_ms: Date.now() - startTime,
       total_messages: agent.messages?.length || 0,
+      ...worktreeState,
     }
   } catch (e) {
-    return { ok: false, resumed: true, name, error: e?.message || String(e) }
+    return { ok: false, resumed: true, name, error: e?.message || String(e), ...worktreeState }
   } finally {
     runningSubagents = Math.max(0, runningSubagents - 1)
   }
 }
 
 export class SubAgentTool extends Tool {
-  constructor({ api, visionApi = null, systemPromptBase, tools, onPermissionRequest, getSubagentTypes, cwd = null, sessionId = null, hookManager = null, parentMessages = null }) {
+  constructor({ api, visionApi = null, systemPromptBase, getSystemPrompt = null, tools, onPermissionRequest, getSubagentTypes, cwd = null, sessionId = null, hookManager = null, parentMessages = null, bgIsolation = 'worktree' }) {
     super({
       name: 'Agent',
       // 【2026-10-20 补编排纪律】原来这里只有一句「创建一个子 agent 独立完成任务」，
@@ -765,6 +799,25 @@ export class SubAgentTool extends Tool {
             description: '默认在后台运行（立即返回 task_id，完成后可用 AgentOutput 取结果）。'
               + '只有当下一步动作**必须**依赖这个 agent 的结果、且期间没有别的有用事情可做时才传 false（同步等待）。',
             default: true
+          },
+          // isolation（对齐官方同名参数）：给这个子 agent 一个**一次性** git worktree。
+          //
+          // 【什么时候用】多个 agent 要并行改同一批文件时 —— 各自在自己的副本里改，
+          // 不会互相覆盖。官方原话：ONLY when agents mutate files in parallel
+          // and would otherwise conflict。
+          //
+          // 【代价】每个 agent 约 200-500ms 建副本 + 占磁盘，别滥用。
+          //
+          // 【清理】跑完用 `git status --porcelain` 判有没有改动：
+          // 没改动 → 自动删掉（官方 "auto-removed if unchanged"）；
+          // 有改动 → 保留并把路径告诉你，否则改动就跟着一起没了。
+          isolation: {
+            type: 'string',
+            enum: ['worktree'],
+            description: '设为 "worktree" 时，这个子 Agent 在**自己的 git worktree 副本**里跑：'
+              + '它所有读写都被限制在副本内，跑完若没改动就自动删掉，有改动则保留并告知路径。'
+              + '\n只在**多个 agent 并行改文件、会互相冲突**时才用。单个 agent 改文件不需要。'
+              + '\n要求当前目录是 git 仓库。',
           },
           // 对齐官方 Claude Code 2.1.x 的 effort：给这个子 Agent 单独指定
           // 思考强度。用途是「派一个只做机械搜索的 Explore 时别烧高思考预算，
@@ -845,6 +898,7 @@ export class SubAgentTool extends Tool {
     this.api = api
     this.visionApi = visionApi
     this.systemPromptBase = systemPromptBase
+    this.getSystemPrompt = getSystemPrompt
     // tools 可以是数组，也可以是返回数组的函数（惰性）。
     // 必须支持惰性：调用方在 registry 里注册 SubAgentTool 本身之前就要把
     // tools 传进来，若此时取数组快照，快照里就永远没有 'Agent' 自己
@@ -864,6 +918,8 @@ export class SubAgentTool extends Tool {
     // 可选参数（默认 null）：不传时行为与旧版完全一致，不会让任何既有调用方报错。
     // 真正的接线由 index.mjs / engine-setup.mjs 传进来（见那边的注释）。
     this.hookManager = hookManager
+    // 'worktree'（默认）时，后台子 Agent 未按 EnterWorktree 前不许写主 checkout。
+    this.bgIsolation = bgIsolation === 'none' ? 'none' : 'worktree'
     // fork 类型要继承的父对话历史。
     // 传函数而不是数组：主对话的 messages 每轮都在变，构造时取快照会拿到旧历史；
     // 且 SubAgentTool 是长生命周期对象（registry 里只注册一次），快照必然过期。
@@ -1001,7 +1057,8 @@ export class SubAgentTool extends Tool {
     const toolListText = effectiveToolNames === null
       ? (disallowed.length ? `(全部，但禁用: ${disallowed.join(', ')})` : '(全部)')
       : effectiveToolNames.join(', ')
-    const subSystemPrompt = this.systemPromptBase + '\n' + cfg.promptAddition +
+    const promptBase = this.getSystemPrompt ? this.getSystemPrompt(cfg.omitClaudeMd === true) : this.systemPromptBase
+    const subSystemPrompt = promptBase + '\n' + cfg.promptAddition +
       `\n\n## 当前子 Agent 类型：${type}\n可用工具：${toolListText}\n`
       + `\n## 轮次预算\n你的工具轮次上限是 ${cfg.maxTurns} 轮。快到上限时会收到系统提示，届时：\n`
       + `任务确实没做完 → 用 **ExtendTurns** 续轮（最多续 4 次、每次最多 +60、硬上限 400）；\n`
@@ -1036,8 +1093,10 @@ export class SubAgentTool extends Tool {
       // Agent 调用都能读到正确的 depth —— 见 getCurrentSpawnDepth 的注释。
       const als = await getDepthAls()
       return als.run({ depth: depth + 1 }, async () => {
+      let agentWt = null
+      let sub = null
+      let outcome = null
       try {
-        let sub = null
         // 【给子 Agent 自主续轮的能力】它不能用 EnterDeepMode（那是主进程全局单例，
         // 对自己无效）。ExtendTurns 直接改 sub.maxTurns，getAgent 用闭包拿当前实例。
         // 必须在 new Agent 之前把工具接好：工具列表是构造参数，事后动不了。
@@ -1075,6 +1134,42 @@ export class SubAgentTool extends Tool {
             subApi = this.api.clone({ model: requestedModel })
           }
         }
+        // ── isolation: "worktree"（对齐官方 Agent 工具的同名参数）──
+        //
+        // 给它一个**一次性** git worktree 当 cwd，并上隔离围栏：
+        // 之后它任何写到副本外的 Edit/Write/Bash 都会被 Tool.run() 拒掉。
+        // 并行改同一批文件时，这是唯一不会互相覆盖的做法。
+        let subCwd = this.cwd
+        // ── bgIsolation（对齐官方 worktree.bgIsolation）──
+        //
+        // 官方语义：'worktree'（默认）下，后台 agent 在 EnterWorktree 之前
+        // **不能**写主 checkout；'none' 放开。
+        //
+        // 这里落到「后台子 Agent」上：它跑多久、改什么用户全程看不见，
+        // 且与用户手上的编辑并行。让它直接改共享工作区，用户的未提交改动
+        // 可能被静默覆盖 —— 不报错，事后才发现。所以默认给一份副本。
+        //
+        // 显式 input.isolation 优先（那是调用方明确要求）；
+        // 没传但 bgIsolation=worktree 且在后台跑时，自动给。
+        const wantIso = input.isolation === 'worktree'
+          || (input.isolation === undefined && this.bgIsolation === 'worktree' && input.run_in_background !== false)
+        if (wantIso) {
+          const base = this.cwd || process.cwd()
+          agentWt = createAgentWorktree(base, input.agent_name || input.description || type)
+          if (!agentWt.ok) {
+            // 显式要求 isolation 的，建不出来就报错（调用方指望它隔离）
+            if (input.isolation === 'worktree') {
+              return `无法为子 Agent 创建隔离 worktree：${agentWt.reason}`
+            }
+            // bgIsolation 自动加的：不在 git 仓库里建不出来是常态，不该让
+            // 整个子 Agent 起不来 —— 退回不隔离，但要留痕提醒。
+            agentWt = null
+            try {
+              console.warn(`[bgIsolation] 无法为后台子 Agent 建隔离 worktree，已在共享工作区运行（${input.agent_name || input.description || type}）`)
+            } catch {}
+          }
+          if (agentWt) subCwd = agentWt.path
+        }
         sub = new Agent({
           api: subApi,
           visionApi: this.visionApi,
@@ -1082,10 +1177,18 @@ export class SubAgentTool extends Tool {
           tools: toolsWithExtend,
           maxTurns: cfg.maxTurns,
           onPermissionRequest: this.onPermissionRequest,
-          cwd: this.cwd,
+          cwd: subCwd,
           sessionId: this.sessionId,
           effortOverride,
         })
+        if (agentWt) {
+          sub._agentWorktree = { ...agentWt, label: input.agent_name || input.description || type }
+          sub.isolation = {
+            root: agentWt.path,
+            parent: agentWt.repoRoot,
+            label: `子 Agent ${input.agent_name || input.description || type}`,
+          }
+        }
         // 子 Agent 继承同一份 hooks（对齐官方：子 Agent 也受 PreToolUse 等约束）。
         // 不继承的话，用户配的「禁止改 X 目录」只在主 Agent 生效，子 Agent 能绕过去 ——
         // 那是权限漏洞，不是风格差异。hookManager 为 null 时保持旧行为。
@@ -1179,7 +1282,7 @@ export class SubAgentTool extends Tool {
           // 里面可能藏伪造的 harness 标记。这里转义后再交回主 Agent ——
           // 见 escapeHarnessMarkup 的注释（对齐官方 SubagentHandback 的处理）。
           // 只转义 result 正文，不动 error（错误信息来自我们自己的代码）。
-          return {
+          return outcome = {
             ok: true,
             type,
             description: input.description || input.prompt.slice(0, 60),
@@ -1187,12 +1290,12 @@ export class SubAgentTool extends Tool {
             duration_ms: duration,
             duration_human: duration < 1000 ? `${duration}ms` : `${(duration / 1000).toFixed(1)}s`,
             token_usage: tokenUsage,
-            turns: sub.turnCount
+            turns: sub.turnCount,
           }
         } catch (e) {
           const duration = Date.now() - startTime
           await fireStop('error', { duration_ms: duration, turns: 0, error: e.message })
-          return {
+          return outcome = {
             ok: false,
             type,
             description: input.description || input.prompt.slice(0, 60),
@@ -1203,6 +1306,8 @@ export class SubAgentTool extends Tool {
           }
         }
       } finally {
+        const state = finishAgentWorktree(sub || (agentWt?.ok ? { _agentWorktree: agentWt } : null))
+        if (outcome) Object.assign(outcome, state)
         runningSubagents = Math.max(0, runningSubagents - 1)
       }
       })

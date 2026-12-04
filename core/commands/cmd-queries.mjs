@@ -22,7 +22,7 @@
  *   todos               取值函数：() => 当前待办数组
  *   contextFiles        上下文文件记录对象（有 .reset()）
  *   formatContextFiles  格式化函数，要传 contextFiles
- *   incognito           取值函数：() => 是否隐身会话（会变，必须 getter）
+ *   omitClaudeMd        取值函数：() => 是否不加载 CLAUDE.md（会变，必须 getter）
  *   trace               { listTraces, readTrace, formatTraceList, formatTraceEvents,
  *                         formatTraceReplay, TRACE_DIR }
  *   config              配置对象（活引用）
@@ -102,9 +102,8 @@ export function makeQueryCommands(ctx) {
       return ctx.formatContextFiles(ctx.contextFiles)
     },
 
-    /** /trace — 运行轨迹（incognito 下禁用，避免把隐身会话写进磁盘轨迹） */
+    /** /trace — 运行轨迹 */
     trace(args) {
-      if (ctx.incognito()) return 'Incognito 会话禁用 /trace'
       const T = ctx.trace
       const sub = String(args[0] || 'list').toLowerCase()
       if (sub === 'list') return T.formatTraceList(T.listTraces({ limit: args[1] || 20 }))
@@ -238,16 +237,7 @@ export function makeSessionCommands(ctx) {
       const dup = ctx.sessionStore.findByTitle?.(title, ctx.sessionId()) || null
       if (dup) return `已有同名会话「${title}」（ID: ${dup}）。换个名字，或先 /delete ${dup} 再命名。`
       ctx.setSessionTitle(title)
-      const sid = ctx.sessionId()
-      ctx.sessionStore.save(sid, {
-        sessionId: sid,
-        title,
-        savedAt: new Date().toISOString(),
-        messages: ctx.agent.getHistory(),
-        todos: ctx.todos(),
-        tokenUsage: ctx.agent.getTokenUsage(),
-        lastPromptTokens: ctx.agent.getLastPromptTokens?.() || 0,
-      })
+      ctx.saveSession()
       return `已命名当前会话: ${title}`
     },
 
@@ -285,8 +275,11 @@ export function makeSessionCommands(ctx) {
           ? new Date(data.savedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
           : '??'
         const msgCount = data?.messages?.length || 0
-        const marker = id === sid ? ' ←' : ''
-        lines.push(`  ${id}  ${savedAt}  ${msgCount}条  ${title}${marker}`)
+        const marker = id === sid ? ' ← 当前' : ''
+        // nomemory 会话要标出来：否则 /load 列表里看不出哪个开着这个模式，
+        // 挑会话恢复时是盲选。
+        const noMem = data?.omitClaudeMd === true ? '  [nomemory]' : ''
+        lines.push(`  ${id}  ${savedAt}  ${msgCount}条  ${title}${noMem}${marker}`)
       }
       return '已保存的会话:\n' + lines.join('\n')
     },
@@ -302,7 +295,8 @@ export function makeSessionCommands(ctx) {
      *
      * 原来「清空但保留 sessionId」的行为改名为 /clear-history（仍有回收站可恢复）。
      */
-    clear() {
+    clear(opts = {}) {
+      const omitClaudeMd = opts.omitClaudeMd === true
       const oldId = ctx.sessionId()
       // 先存盘，保证旧会话能被 /resume 找回（官方也是这个语义）
       try { ctx.saveSession() } catch { /* 存不下不拦开新会话 */ }
@@ -310,7 +304,8 @@ export function makeSessionCommands(ctx) {
       ctx.setSessionId(newId)
       ctx.setSessionTitle(null)
       ctx.setTodos([])
-      ctx.setIncognito(false)
+      // 新会话默认恢复加载 CLAUDE.md；/new nomemory 显式要求不加载。
+      ctx.setOmitClaudeMd?.(omitClaudeMd)
       ctx.agent.clear()
       ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
       const fs = ctx.fsSession?.()
@@ -325,6 +320,7 @@ export function makeSessionCommands(ctx) {
       // 新会话也是一次会话开始（官方 source 枚举里有 'clear'）
       try { ctx.hookManager?.trigger?.('SessionStart', { event: 'SessionStart', source: 'clear' })?.catch?.(() => {}) } catch {}
       return `当前对话已保存 (ID: ${oldId})，已开始新对话 (ID: ${newId})。用 /resume ${oldId} 可恢复旧对话。`
+        + (omitClaudeMd ? '\n本会话不加载 CLAUDE.md（nomemory）。' : '')
     },
 
     /**
@@ -356,6 +352,7 @@ export function makeSessionCommands(ctx) {
           title: ctx.sessionTitle(),
           messages: ctx.agent.getHistory(),
           todos: ctx.todos(),
+          omitClaudeMd: ctx.omitClaudeMd?.() === true,
           tokenUsage: ctx.agent.getTokenUsage?.(),
         }, null, 2), 'utf-8')
         // 只保留最近 50 份
@@ -407,6 +404,10 @@ export function makeSessionCommands(ctx) {
         const d = JSON.parse(ctx.readFileSync(`${dir}/${files[idx]}`, 'utf-8'))
         const messages = Array.isArray(d.messages) ? d.messages : []
         ctx.agent.setHistory(messages)
+        ctx.setTodos(d.todos || [])
+        if (d.omitClaudeMd !== undefined) ctx.setOmitClaudeMd?.(d.omitClaudeMd === true)
+        ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
+        ctx.saveSession()
         return `已恢复 ${messages.length} 条消息（来自 ${d.clearedAt?.slice(0, 16).replace('T', ' ')}）。`
       } catch (e) { return `恢复失败：${e?.message || e}` }
     },
@@ -415,8 +416,14 @@ export function makeSessionCommands(ctx) {
      * /new — 官方 /clear 的别名（`aliases: ["reset", "new"]`）。
      * 2026-10-22 起与 /clear 完全等价，直接复用同一实现，避免两套逻辑漂移。
      */
-    new() {
-      return this.clear()
+    /**
+     * /new [nomemory] — 开新会话。
+     *   /new            等价 /clear
+     *   /new nomemory   新会话不注入 CLAUDE.md（会话级，只影响这一个会话）
+     */
+    new(args = []) {
+      const sub = String(Array.isArray(args) ? (args[0] ?? '') : (args ?? '')).trim().toLowerCase()
+      return makeSessionCommands(ctx).clear({ omitClaudeMd: sub === 'nomemory' })
     },
 
     /**
@@ -471,7 +478,7 @@ export function makeSessionCommands(ctx) {
         ctx.setSessionId(targetId)
         ctx.setSessionTitle(data.title || null)
         ctx.setTodos(data.todos || [])
-        ctx.setIncognito(data.incognito === true)
+        ctx.setOmitClaudeMd(data.omitClaudeMd === true)
         ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
         if (data.tokenUsage) {
           const tu = ctx.agent.getTokenUsage?.()
@@ -506,7 +513,7 @@ export function makeSessionCommands(ctx) {
       ctx.setSessionId(targetId)
       ctx.setSessionTitle(data.title || null)
       ctx.setTodos(data.todos || [])
-      ctx.setIncognito(data.incognito === true)
+      ctx.setOmitClaudeMd(data.omitClaudeMd === true)
       ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
       if (data.tokenUsage) {
         const tu = ctx.agent.getTokenUsage?.()
@@ -514,7 +521,7 @@ export function makeSessionCommands(ctx) {
       }
       const n = Array.isArray(data.messages) ? data.messages.length : 0
       if (n === 0) return `已切回会话 ${targetId}（记录为空，可能被 /clear 过；找回内容用 /clear-restore）`
-      return `已恢复${data.incognito ? ' Incognito 隔离' : ''}会话${data.title ? `: ${data.title}` : ''} (${n} 条消息)`
+      return `已恢复会话${data.title ? `: ${data.title}` : ''} (${n} 条消息)${data.omitClaudeMd ? ' · nomemory（不加载 CLAUDE.md）' : ''}`
         + `\n（从 ${curId} 切走；切回用 /resume ${curId}）`
         + (() => { const h = ctx.replayHistory ? ctx.replayHistory(data.messages) : ''; return h ? '\n' + h : '' })()
     },

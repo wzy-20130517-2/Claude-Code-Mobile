@@ -1,8 +1,6 @@
 // Claude Code Mobile - 持久化
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, openSync, readSync, closeSync, renameSync } from 'node:fs'
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, openSync, readSync, closeSync, renameSync, copyFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { backupToTrash } from './trash.mjs'
-import { atomicWrite } from '../infra/atomic.mjs'
 import { DATA_DIR } from '../infra/paths.mjs'
 
 /**
@@ -130,13 +128,55 @@ export class ClaudeMdLoader {
   static format(contents) { return contents.length === 0 ? '' : '\n\n# 项目上下文 (CLAUDE.md)\n\n' + contents.map(c => `## ${c.path}\n${c.content}\n`).join('\n') }
 }
 
-// 会话文件覆盖阈值：消息数差异超过此值先备份旧文件到回收站
-const SESSION_BACKUP_DIFF_THRESHOLD = 5
-
 // 会话文件数上限（仿 trash.mjs 的 MAX_TRASH_FILES）：
 // SessionStore.save 原来只写不删，会话文件无限累积（实测 10 个 1.2MB，
 // 长期挂着会更胖）。超出上限时删 mtime 最旧的，但永不删当前正在写的那个。
 const MAX_SESSION_FILES = 30
+
+// ── 会话回收站（cleared/）────────────────────────────────────
+//
+// 【为什么不进 trash/】trash/ 是「文件修改/删除」的回收站（/trash、/undo），
+// 里面该是源码、文档这类东西。会话是另一种东西：它是整段对话，
+// 用 /clear-restore 恢复，混进 /trash 会让两个列表都变得没法看
+//（实测：/trash 里 203 个文件里 84 个是同一份会话的重复副本）。
+//
+// 与 /clear-history 共用同一个目录和格式，所以 /clear-restore 能列出它们。
+const CLEARED_DIR_NAME = 'cleared'
+const MAX_CLEARED_FILES = 50
+
+// ─────────────────────────────────────────────────────────────────────────
+// 会话存储：JSONL 追加式
+//
+// 【为什么不是整文件重写（2026-11-06 改）】
+// 旧实现是每个会话一个 .json，save() 时 JSON.stringify 整个历史再覆盖写。
+// 两个真实后果：
+//   1. **工具调用中途退出会丢数据**。旧实现只在「每轮结束」和「30 秒定时器」
+//      两个时点落盘，而一次工具调用可能跑几分钟（Bash 长命令、子 Agent）。
+//      这期间进程一挂，整轮的内容全没了 —— 用户抱怨的正是这个。
+//   2. 重写成本随历史线性增长。会话到 600+ 条时，每轮都要序列化 ~1MB 再写盘。
+//      所以「30 秒一次」不能再调小 —— 调小就是反复重写大文件。
+//
+// 官方 Claude Code 用 JSONL：每条 entry 一产生就入队，100ms 内追加一行
+//（num137.js:13986 FLUSH_INTERVAL_MS = 100，14049 enqueueWrite，14185 drainQueuesOnce）。
+// 追加是 O(1)，与历史长度无关，所以能做得又勤又便宜。
+//
+// 【格式】<sid>.jsonl
+//   第 1 行：{ __meta: true, sessionId, title, savedAt, omitClaudeMd, tokenUsage, ... }
+//   后续行 ：一条消息，原样一行 JSON
+// 元数据放首行而不是每行重复：省空间，且 load 时读一行就知道标题/开关状态。
+//
+// 【兼容】旧 .json 在构造时自动迁移成 .jsonl，迁完原文件改名 .migrated
+//（不删，万一迁移逻辑有 bug 还能找回；/trash 里也能看到）。
+// ─────────────────────────────────────────────────────────────────────────
+
+/** 元数据字段：这些进首行，不进消息流。 */
+const META_FIELDS = [
+  'sessionId', 'title', 'savedAt', 'omitClaudeMd', 'todos',
+  'tokenUsage', 'lastPromptTokens', 'createdAt', 'projectId',
+  'branchedFrom', 'branchedAt', 'display',
+  'providerId', 'model', 'thinking', 'thinkingEffort', 'research_mode',
+  'workspacePath', 'updatedAt',
+]
 
 export class SessionStore {
   /**
@@ -150,33 +190,220 @@ export class SessionStore {
     const root = rootDir || DATA_DIR
     this.rootDir = root; this.sessionsDir = join(root, 'sessions')
     if (!existsSync(this.sessionsDir)) mkdirSync(this.sessionsDir, { recursive: true })
+    // 旧格式一次性迁移（幂等：迁过的会改名成 .migrated，下次不会再碰）
+    try { this._migrateLegacy() } catch { /* 迁移失败不影响启动，下次再试 */ }
   }
-  save(sid, data) {
-    const f = join(this.sessionsDir, `${sid}.json`)
-    // 覆盖前防护：如果旧文件存在且 messages 数差异较大，先备份到回收站
-    // 主要防 /clear 或 resume 后用同一个 sid 写入完全不同的对话内容
-    if (existsSync(f)) {
+
+  /** 会话文件路径。 */
+  _path(sid) { return join(this.sessionsDir, `${sid}.jsonl`) }
+
+  /**
+   * 把旧的 <sid>.json 迁成 <sid>.jsonl。
+   *
+   * 只在构造时跑一次；迁完把原文件改名 `.migrated` 而不是删掉 ——
+   * 迁移代码万一有 bug，用户的对话还在这儿，能自己打开抢救。
+   * 已存在同名 .jsonl 的跳过（说明之前迁过了，或者新会话已经占了这名字）。
+   */
+  _migrateLegacy() {
+    let files
+    try { files = readdirSync(this.sessionsDir) } catch { return }
+    const legacy = files.filter(f => f.endsWith('.json') && !f.endsWith('.json.bak'))
+    if (legacy.length === 0) return
+    let ok = 0, failed = 0
+    for (const name of legacy) {
+      const sid = name.slice(0, -5)
+      const src = join(this.sessionsDir, name)
+      const dst = this._path(sid)
+      if (existsSync(dst)) {
+        // 已经迁过了（或新会话占用了这个名字）—— 旧文件改名存档，别留着混淆 list()
+        try { renameSync(src, src + '.migrated') } catch {}
+        continue
+      }
+      let data
+      try { data = JSON.parse(readFileSync(src, 'utf-8')) }
+      catch {
+        try { renameSync(src, `${src}.orphaned-${Date.now()}`) } catch {}
+        failed++
+        continue
+      }
       try {
-        const old = JSON.parse(readFileSync(f, 'utf-8'))
-        const oldN = Array.isArray(old?.messages) ? old.messages.length : 0
-        const newN = Array.isArray(data?.messages) ? data.messages.length : 0
-        if (Math.abs(oldN - newN) > SESSION_BACKUP_DIFF_THRESHOLD) {
-          backupToTrash(f, `session-${sid}-before-overwrite`)
-        }
-      } catch { /* 旧文件解析失败不阻塞写入 */ }
+        const { lines } = this._toLines(sid, data)
+        const tmp = dst + '.tmp'
+        writeFileSync(tmp, lines, 'utf-8')
+        renameSync(tmp, dst)          // 原子落位：中途失败不会留半个文件
+        renameSync(src, src + '.migrated')
+        ok++
+      } catch { failed++ }
     }
-    atomicWrite(f, JSON.stringify(data, null, 2), 'utf-8')
+    try {
+      this.logger?.info?.(`[Session] 迁移 ${ok} 个会话到 JSONL${failed ? `，${failed} 个失败（原文件保留）` : ''}`)
+    } catch {}
+  }
+
+  /** 把完整会话对象转成 JSONL 文本（首行 meta + 每行一条消息）。 */
+  _toLines(sid, data) {
+    const meta = { __meta: true, sessionId: data?.sessionId || sid }
+    for (const k of META_FIELDS) {
+      if (k === 'sessionId') continue
+      if (data?.[k] !== undefined) meta[k] = data[k]
+    }
+    const msgs = Array.isArray(data?.messages) ? data.messages : []
+    const lines = [JSON.stringify(meta)]
+    for (const m of msgs) {
+      try { lines.push(JSON.stringify(m)) } catch { /* 循环引用等异常单条跳过，不毁整个文件 */ }
+    }
+    return { lines: lines.join('\n') + '\n', meta, count: msgs.length }
+  }
+
+  /**
+   * 全量保存（覆盖）。
+   *
+   * 【什么时候还用它】元数据变化（/rename、切 provider）、以及 /branch 分叉这种
+   * 「历史整体不同」的场景。高频路径（每条消息）请用 append()。
+   *
+   * 实现是「写临时文件 + 原子改名」，所以中途崩溃不会留下半个文件。
+   */
+  save(sid, data) {
+    const f = this._path(sid)
+    // 【这里曾经有个「条数差 > 5 就备份」的判断，已删除】
+    // 它的本意是「防止 /clear 后用同一 sid 写入完全不同的对话把旧记录冲掉」，
+    // 但实现比的是「磁盘条数 vs 内存条数差多少」—— 正常对话每轮都在增长，
+    // 跨过 5 条就触发一次，等于**每几轮就把整个历史复制一份**。
+    // 实测一天攒了 47 份同一会话的完整副本（每份 1MB+），把回收站塞满。
+    // 而且现在消息走 append 逐条落盘，save() 只在元数据变化/退出时调用，
+    // 内容和磁盘上几乎一致，再备份一遍纯属浪费。
+    // 真要保历史，用户显式用 /clear-history（走会话回收站 cleared/）。
+    try {
+      const { lines } = this._toLines(sid, data)
+      const tmp = f + '.tmp'
+      writeFileSync(tmp, lines, 'utf-8')
+      renameSync(tmp, f)
+    } catch (e) {
+      // 写失败不能静默：调用方以为存住了，实际没有
+      try { this.logger?.error?.(`[Session] 保存 ${sid} 失败: ${e?.message || e}`) } catch {}
+      throw e
+    }
     this.prune(sid)
   }
 
+  /**
+   * 追加一条消息 —— **这是高频路径**。
+   *
+   * O(1)：只往文件末尾写一行，跟历史多长无关。
+   * 文件不存在时先写首行 meta（会话第一次落盘）。
+   *
+   * @param {string} sid
+   * @param {object} message 一条消息（原样 JSON 序列化）
+   * @returns {boolean} 写入成功与否（失败不抛，调用方多数场景不该被落盘拖垮）
+   */
+  append(sid, message) {
+    const f = this._path(sid)
+    try {
+      let line
+      try { line = JSON.stringify(message) } catch { return false }
+      if (!existsSync(f)) {
+        // 首次落盘：先补一个最小 meta 行，否则 load 时首行会被当成消息
+        writeFileSync(f, JSON.stringify({ __meta: true, sessionId: sid, savedAt: new Date().toISOString() }) + '\n', 'utf-8')
+      }
+      const fd = openSync(f, 'r')
+      let needsNewline = false
+      try {
+        const size = statSync(f).size
+        if (size > 0) {
+          const last = Buffer.alloc(1)
+          readSync(fd, last, 0, 1, size - 1)
+          needsNewline = last[0] !== 10
+        }
+      } finally { closeSync(fd) }
+      appendFileSync(f, (needsNewline ? '\n' : '') + line + '\n', 'utf-8')
+      return true
+    } catch (e) {
+      try { this.logger?.warn?.(`[Session] 追加 ${sid} 失败: ${e?.message || e}`) } catch {}
+      return false
+    }
+  }
+
+  /** 只更新元数据（不动消息流）—— /rename、开关切换用。 */
+  updateMeta(sid, patch) {
+    const f = this._path(sid)
+    if (!existsSync(f)) return false
+    try {
+      const raw = readFileSync(f, 'utf-8')
+      const nl = raw.indexOf('\n')
+      if (nl === -1) return false
+      const head = JSON.parse(raw.slice(0, nl))
+      if (!head || head.__meta !== true) return false
+      const merged = { ...head, ...patch, __meta: true, sessionId: head.sessionId || sid }
+      const rest = raw.slice(nl + 1)
+      const tmp = f + '.tmp'
+      writeFileSync(tmp, JSON.stringify(merged) + '\n' + rest, 'utf-8')
+      renameSync(tmp, f)
+      return true
+    } catch { return false }
+  }
+
+  /**
+   * 把一份会话文件存进会话回收站（cleared/），格式与 /clear-history 一致。
+   *
+   * @param {string} sid
+   * @param {string} file 源文件路径（.jsonl）
+   * @param {string} reason 写进 kind 后缀，便于 /clear-restore 列表里分辨
+   * @returns {boolean}
+   */
+  _backupSession(sid, file, reason = 'session') {
+    try {
+      const dir = join(this.rootDir, CLEARED_DIR_NAME)
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+      const data = this.load(sid, { quarantine: false })
+      if (!data) {
+        // 解析不出来（可能正是文件损坏才要淘汰）→ 原样拷贝一份，至少不丢字节
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+        copyFileSync(file, join(dir, `${sid}-${reason}-${stamp}.jsonl`))
+        this._pruneCleared()
+        return true
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      writeFileSync(join(dir, `${sid}-${reason}-${stamp}.json`), JSON.stringify({
+        kind: `session-${reason}`,
+        clearedAt: new Date().toISOString(),
+        sessionId: sid,
+        ...data,
+        title: data.title ?? null,
+        messages: data.messages || [],
+      }, null, 2), 'utf-8')
+      this._pruneCleared()
+      return true
+    } catch { return false }
+  }
+
+  /** 会话回收站只保留最近 MAX_CLEARED_FILES 份。 */
+  _pruneCleared() {
+    try {
+      const dir = join(this.rootDir, CLEARED_DIR_NAME)
+      const files = readdirSync(dir)
+        .filter(f => f.endsWith('.json') || f.endsWith('.jsonl'))
+        .map(name => ({ name, mtime: statSync(join(dir, name)).mtimeMs }))
+        .sort((a, b) => a.mtime - b.mtime)
+      let excess = files.length - MAX_CLEARED_FILES
+      for (const f of files) {
+        if (excess-- <= 0) break
+        try { unlinkSync(join(dir, f.name)) } catch {}
+      }
+    } catch {}
+  }
+
+  _countLines(f) {
+    try { return readFileSync(f, 'utf-8').split('\n').filter(Boolean).length } catch { return 0 }
+  }
+
   // 超出 MAX_SESSION_FILES 时删最旧（mtime 排序）；永不删当前活跃会话。
-  // 删除前照 SessionStore.delete 的惯例先备份一份进文件回收站，可 /trash restore 找回。
+  // 删除前备份进会话回收站，可 /clear-restore 找回。
   prune(keepSid) {
     try {
       const entries = readdirSync(this.sessionsDir)
-        .filter(x => x.endsWith('.json') && !x.endsWith('.bak'))
+        .filter(x => x.endsWith('.jsonl'))
         .map(x => {
-          try { return { name: x, sid: x.replace('.json', ''), mtime: statSync(join(this.sessionsDir, x)).mtimeMs } } catch { return null }
+          try { return { name: x, sid: x.replace('.jsonl', ''), mtime: statSync(join(this.sessionsDir, x)).mtimeMs } } catch { return null }
         })
         .filter(Boolean)
       if (entries.length <= MAX_SESSION_FILES) return
@@ -185,72 +412,110 @@ export class SessionStore {
       for (const e of drop) {
         if (e.sid === keepSid) continue // 活跃会话永不删
         const full = join(this.sessionsDir, e.name)
-        try { backupToTrash(full, `session-${e.sid}-auto-prune`) } catch {}
+        // 会话进会话回收站，不进 trash/（见 _backupSession 注释）
+        if (!this._backupSession(e.sid, full, 'auto-prune')) continue
         try { unlinkSync(full) } catch {}
       }
     } catch { /* 清理失败不阻塞保存 */ }
   }
+
   /**
-   * 读取会话。找不到或解析失败都返回 null，但**解析失败会把原文件改名保留**。
+   * 读取会话：首行 meta + 其余行消息，拼回旧的对象形状。
    *
-   * 【为什么必须保留（2026-10-20）】原来解析失败直接 `return null`，
-   * 表面上无害（启动路径 tryResume 不会崩），实际是数据丢失的入口：
-   *   1. 用户感知是「会话凭空消失」—— /load 里还在（文件名还在），
-   *      但 /resume 说恢复不了，没有任何提示说明为什么
-   *   2. 更糟的是后续 save 会写到**同一个路径**，把唯一副本覆盖掉。
-   *      一个偶发的半截写入/磁盘满，就永久毁掉整段对话。
-   * 改名成 `.orphaned-<时间戳>` 后：原内容一字不丢，用户能自己打开抢救，
-   * 新会话也能正常写入同名文件（不冲突），且日志留痕说明发生了什么。
+   * 【单行损坏怎么办】跳过那一行继续读，**不整份作废**。
+   * 旧实现是整文件 JSON.parse，一处坏掉全丢；JSONL 一行的损坏只影响一行，
+   * 这本身就是换格式带来的可靠性收益。
+   * 但如果 meta 行解析不出来，说明文件结构不可信 —— 按原来的做法改名保留。
    */
-  load(sid) {
-    const f = join(this.sessionsDir, `${sid}.json`)
+  load(sid, { quarantine = true } = {}) {
+    const f = this._path(sid)
     if (!existsSync(f)) return null
-    try {
-      return JSON.parse(readFileSync(f, 'utf-8'))
-    } catch (e) {
-      const orphan = `${f}.orphaned-${Date.now()}`
-      try { renameSync(f, orphan) } catch { /* 改名失败也不能让调用方崩 */ }
-      try {
-        this.logger?.warn?.(`[Session] ${sid} 解析失败（${e.message}），原文件已保留为 ${orphan}`)
-      } catch { /* logger 自身出错不影响主流程 */ }
+    let raw
+    try { raw = readFileSync(f, 'utf-8') } catch { return null }
+    const lines = raw.split('\n').filter(Boolean)
+    if (lines.length === 0) return { sessionId: sid, messages: [] }
+
+    let meta = null
+    let bad = 0
+    const messages = []
+    for (let i = 0; i < lines.length; i++) {
+      let obj
+      try { obj = JSON.parse(lines[i]) } catch { bad++; continue }
+      if (i === 0 && obj && obj.__meta === true) { meta = obj; continue }
+      messages.push(obj)
+    }
+    if (!meta) {
+      // 首行不是 meta：文件结构不对（可能是被外部改过），改名保留 + 返回 null
+      if (quarantine) {
+        const orphan = `${f}.orphaned-${Date.now()}`
+        try { renameSync(f, orphan) } catch {}
+        try { this.logger?.warn?.(`[Session] ${sid} 首行不是元数据，文件已保留为 ${orphan}`) } catch {}
+      }
       return null
     }
+    if (bad > 0) {
+      try { this.logger?.warn?.(`[Session] ${sid} 有 ${bad} 行损坏已跳过（其余 ${messages.length} 条正常）`) } catch {}
+    }
+    const out = { ...meta, messages }
+    delete out.__meta
+    if (!out.sessionId) out.sessionId = sid
+    return out
   }
-  list() { return existsSync(this.sessionsDir) ? readdirSync(this.sessionsDir).filter(f => f.endsWith('.json')).map(f => f.replace('.json','')) : [] }
+
+  /** 列出所有会话 ID（.jsonl）。 */
+  list() {
+    if (!existsSync(this.sessionsDir)) return []
+    try {
+      return readdirSync(this.sessionsDir)
+        .filter(f => f.endsWith('.jsonl'))
+        .map(f => f.replace('.jsonl', ''))
+    } catch { return [] }
+  }
+
   /**
    * 按标题找会话（重名保护用）：命中返回 sid，没有返回 null。
    *
-   * 只读每个文件头部 4KB：会话 JSON 是 pretty-print，title 紧跟 sessionId
-   * 在前几十字节；没必要把每个会话几百 KB 的全文都解析一遍。
-   * 读不出/损坏的文件直接跳过（不阻塞命名）。
+   * 分块读完首行：metadata 可能包含很长的待办清单。
+   * 读不出/损坏的直接跳过（不阻塞命名）。
    */
   findByTitle(title, excludeSid = null) {
     const want = String(title || '').trim()
     if (!want) return null
     for (const sid of this.list()) {
       if (sid === excludeSid) continue
-      let head = ''
-      try {
-        const fd = openSync(join(this.sessionsDir, `${sid}.json`), 'r')
-        try {
-          const buf = Buffer.alloc(4096)
-          const n = readSync(fd, buf, 0, 4096, 0)
-          head = buf.subarray(0, n).toString('utf-8')
-        } finally { closeSync(fd) }
-      } catch { continue }
-      const m = head.match(/"title"\s*:\s*("(?:[^"\\]|\\.)*")/)
-      if (!m) continue
-      let t = null
-      try { t = JSON.parse(m[1]) } catch { continue }
-      if (t && String(t).trim() === want) return sid
+      const meta = this._readMeta(sid)
+      if (meta && String(meta.title || '').trim() === want) return sid
     }
     return null
   }
+
+  /** 只读首行 meta（不解析整个会话）。 */
+  _readMeta(sid) {
+    const f = this._path(sid)
+    const chunks = []
+    try {
+      const fd = openSync(f, 'r')
+      try {
+        const buf = Buffer.alloc(4096)
+        let n
+        while ((n = readSync(fd, buf, 0, buf.length, null)) > 0) {
+          const nl = buf.subarray(0, n).indexOf(10)
+          chunks.push(Buffer.from(buf.subarray(0, nl === -1 ? n : nl)))
+          if (nl !== -1) break
+        }
+      } finally { closeSync(fd) }
+    } catch { return null }
+    const first = Buffer.concat(chunks).toString('utf-8')
+    try {
+      const o = JSON.parse(first)
+      return o && o.__meta === true ? o : null
+    } catch { return null }
+  }
+
   latest() {
     const list = this.list(); if (list.length === 0) return null
-    // 单个文件被并发删除时 statSync 会抛，逐个 try 跳过失效项
     const s = list.map(id => {
-      try { return { id, mtime: statSync(join(this.sessionsDir,`${id}.json`)).mtimeMs } } catch { return null }
+      try { return { id, mtime: statSync(this._path(id)).mtimeMs } } catch { return null }
     }).filter(Boolean).sort((a,b) => b.mtime - a.mtime)
     return s.length ? s[0].id : null
   }
@@ -266,15 +531,15 @@ export class SessionStore {
     const list = this.list().filter(id => id !== excludeId)
     if (list.length === 0) return null
     const s = list.map(id => {
-      try { return { id, mtime: statSync(join(this.sessionsDir,`${id}.json`)).mtimeMs } } catch { return null }
+      try { return { id, mtime: statSync(this._path(id)).mtimeMs } } catch { return null }
     }).filter(Boolean).sort((a,b) => b.mtime - a.mtime)
     return s.length ? s[0].id : null
   }
   delete(sid) {
-    const f = join(this.sessionsDir, `${sid}.json`)
+    const f = this._path(sid)
     if (!existsSync(f)) return false
-    // 删除前也备份一份
-    try { backupToTrash(f, `session-${sid}-before-delete`) } catch {}
+    // 删除前先进会话回收站（/clear-restore 能找回）
+    if (!this._backupSession(sid, f, 'before-delete')) return false
     unlinkSync(f); return true
   }
 }

@@ -3515,6 +3515,16 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
           if (data?.session?.thinkingEffort) setThinkingEffort(data.session.thinkingEffort);
           if (typeof data?.session?.thinking === 'boolean') setThinkingEnabled(data.session.thinking);
           if (data?.refreshModels) window.dispatchEvent(new CustomEvent('webModelsChanged'));
+          const appliedSession = data?.session;
+          if (appliedSession?.title) setConversationTitle(appliedSession.title);
+          if (appliedSession?.id && appliedSession.id !== conversationId) {
+            setMessagesFor(appliedSession.id, () => (appliedSession.messages || []).map(sanitizeInlineArtifactMessage));
+            setLocalId(appliedSession.id);
+            navigate(`/chat/${appliedSession.id}`, { replace: true });
+            window.dispatchEvent(new CustomEvent('conversationTitleUpdated'));
+          } else if (appliedSession && /^\/(clear-history|clear-restore|rewind)(\s|$)/.test(userMessageText.trim())) {
+            setMessagesFor(conversationId!, () => (appliedSession.messages || []).map(sanitizeInlineArtifactMessage));
+          }
         }
         // TodoWrite 进度
         if (event === 'todos' && Array.isArray(data?.todos)) {

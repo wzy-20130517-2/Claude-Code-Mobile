@@ -24,7 +24,7 @@ import { HELP_TOPICS, HELP_TOPIC_ALIASES } from './help-topics.mjs'
  *   slashCommands        真实注册表（用于对账）
  *   openOverlay          分页弹层
  *   isNonInteractive     () => 是否非交互（QQ / Agent）
- *   incognitoMode        () => 是否隐身
+ *   omitClaudeMd         () => 是否不加载 CLAUDE.md
  *   rl / fsSession       () => 交互层实例
  */
 export function makeHelpCommand(ctx) {
@@ -41,7 +41,7 @@ export function makeHelpCommand(ctx) {
 
         // 【无参 = 分页弹层】对齐官方 HelpV2：Pane 框 + Tab 切页 + 滚动 + Esc 关。
         // 带主题参数时仍回纯文本（AI 可引用、管道可用）。
-        if (!topic && ctx.fsSession() && !ctx.incognitoMode()) {
+        if (!topic && ctx.fsSession() && !ctx.omitClaudeMd?.()) {
           // ⚠ overlay 的每一页要的是【行数组】，不是整段字符串。
           //   直接传字符串的话它会被当成可迭代对象逐字符渲染 ——
           //   屏幕上就是每个字占一行、「还有 1728 行」（2026-09-13 踩过）。

@@ -32,7 +32,7 @@ export function buildStatusReport({
   permissionMode = '',
   deepMode = false,
   planMode = false,
-  incognito = false,
+  omitClaudeMd = false,
   autoDaemon = null,
   bgTasks = 0,
   // 只在 /status probe 时传入（探测结果），默认 null = 不显示这一节
@@ -85,7 +85,7 @@ export function buildStatusReport({
   ]
   if (deepMode) modeRows.push(['Deep 模式', '开'])
   if (planMode) modeRows.push(['计划模式', '开'])
-  if (incognito) modeRows.push(['隐身会话', '开'])
+  if (omitClaudeMd) modeRows.push(['CLAUDE.md', '不加载'])
   sections.push({ title: '模式', rows: modeRows })
 
   const toolRows = [['内置工具', `${toolCount} 个`]]

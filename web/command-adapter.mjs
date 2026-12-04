@@ -248,12 +248,17 @@ export function buildWebCtx(runtime, deps = {}) {
     get multiUndo() { return runtime.toolkit?.multiUndo || null },
 
     // ── 会话控制（/new 用）──
-    // runtime 在 Web 侧持有 id / title / todos / incognito，改用 setter 回调改，
+    // runtime 在 Web 侧持有 id / title / todos / omitClaudeMd，改用 setter 回调改，
     // 因为命令模块拿到的 ctx 是只读投影，没法直接给 runtime 赋值。
     newSessionId: () => randomUUID().slice(0, 8),
-    setSessionId: (id) => { runtime.id = id },
+    setSessionId: (id) => deps.setSessionId(runtime, id),
     setTodos: (list) => { runtime.todos = list },
-    setIncognito: (on) => { runtime.incognito = !!on },
+    setOmitClaudeMd: (on) => {
+      runtime.omitClaudeMd = !!on
+      // 光改标志没用：真正决定「注不注入 CLAUDE.md」的是 toolkit 的开关，
+      // getSystemPrompt 每次现读它。两处都要改。
+      try { runtime.toolkit?.setOmitClaudeMd?.(runtime.omitClaudeMd) } catch {}
+    },
 
     // ── 文件读写（给命令模块用，不是给用户看的）──
     // 这些是 node:fs 的直接透传，命令模块里写 ctx.existsSync(...) 而不是 import fs，
@@ -321,8 +326,6 @@ export function buildWebCtx(runtime, deps = {}) {
     getTokens: deps.getTokens,
     // 子 agent 刷新（/agents 用）
     onReload: deps.onReload,
-    // 受保护路径判断（incognito 下禁止读写 claude-code-mobile 目录）
-    isProtectedPath: deps.isProtectedPath ?? (() => false),
     // QQ 桥（/qq 用）。
     // 【2026-09-24 更新】Web/CCM 现在也有桥了（web/qq-integration.mjs）。
     // 用 getter 而不是直接传值：桥是异步启动的，ctx 可能先于桥存在；
@@ -527,7 +530,7 @@ export function buildWebCtx(runtime, deps = {}) {
     cmdPermissions: deps.cmdPermissions,
     customCommands: deps.customCommands,
     customAgents: deps.customAgents,
-    getCurrentSystemPrompt: deps.getCurrentSystemPrompt,
+    getCurrentSystemPrompt: () => runtime.toolkit?.getSystemPrompt() || runtime.agent?.systemPrompt,
 
     // ── 其它 ──
     trace: deps.trace,
@@ -540,13 +543,7 @@ export function buildWebCtx(runtime, deps = {}) {
     recentErrors: deps.recentErrors ?? [],
     contextFiles: deps.contextFiles,
     formatContextFiles: deps.formatContextFiles,
-    incognito: () => !!runtime.incognito,
-    // 【2026-09-24 加别名】cmd-misc 的 /summary 读 ctx.incognitoMode()，
-    // 而这里提供的是 ctx.incognito() —— 名字对不上就报 "is not a function"。
-    // 实测：/summary 在 Web 上直接崩（回退手写分支）。
-    // 两个名字都留着：cmd-queries 的 /incognito 用 ctx.incognito，
-    // cmd-misc 的 /summary 用 ctx.incognitoMode，各有各的调用点。
-    incognitoMode: () => !!runtime.incognito,
+    omitClaudeMd: () => !!runtime.omitClaudeMd,
     sessionStartTime: runtime.createdAt ? new Date(runtime.createdAt).getTime() : Date.now(),
 
     // ── Web 专属：让模块知道自己在 Web 上跑 ──
