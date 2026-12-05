@@ -9,12 +9,6 @@
 //   BashOutput  = 轮询式，要模型主动调，timeout 上限 30000ms
 //   Monitor     = 推式，stdout 每出一行就往模型上下文里注入一条 <task_notification>
 //
-// 【推送通道】不直接碰 agent.mjs：本工具构造时收一个 `pushSteering` 函数
-//（由注册方注入 `() => agent.pushSteering`）。没有这个函数时降级成
-// 「可轮询 handle」——把累积的行留在内存里，由 BashOutput 的增量读取走，
-// 报告里对 main 的接线说明见 audit/fix-monitor-r4-report.md。
-//
-// 【三个坑】去重 / 行数上限 / 通道缺失，处理见下方常量与注释。
 import { Tool } from './tools.mjs'
 import {
   startBackgroundBash,
@@ -43,8 +37,8 @@ function clampInt(v, lo, hi, dflt) {
 }
 
 function truncateLine(line) {
-  if (line.length <= MAX_LINE_CHARS) return line
-  return line.slice(0, MAX_LINE_CHARS) + `…[截断, 原 ${line.length} 字符]`
+  const truncated = line.length <= MAX_LINE_CHARS ? line : line.slice(0, MAX_LINE_CHARS) + `…[截断, 原 ${line.length} 字符]`
+  return truncated.replace(/[&<>]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])
 }
 
 /**
@@ -187,12 +181,12 @@ function monitorTask(task, { pattern, tailLines, push }) {
       const matched = state.regex && !state.regex.test(tail) ? [] : [tail]
       if (matched.length) pushLines(matched)
     }
-    const t = getBackgroundTask(task.taskId)
-    const code = t?.exitCode ?? null
+    const status = task.status
+    const code = task.exitCode ?? '无'
     if (state.push) {
       try {
         state.push(
-          `<task_notification task="${task.taskId}">[Monitor 结束：命令已退出，exitCode=${code}。` +
+          `<task_notification task="${task.taskId}">[Monitor 结束：status=${status}，exitCode=${code}。` +
           `共推送 ${state.pushedTotal} 行${state.stopped ? '（已达上限后停止）' : ''}。` +
           `完整输出用 BashOutput(task_id="${task.taskId}") 读取]</task_notification>`
         )
@@ -221,11 +215,7 @@ function attachToExisting(taskId) {
 }
 
 export class MonitorTool extends Tool {
-  /**
-   * @param {{pushSteering?: () => ((text: string) => void) | null}} opts
-   *   pushSteering 返回真正的推送函数（agent.pushSteering）。缺省 = 降级模式。
-   */
-  constructor({ pushSteering = null } = {}) {
+  constructor() {
     super({
       name: 'Monitor',
       description: '启动一个后台命令并把它的 stdout/stderr **逐行实时推送**给你（不等你轮询）。'
@@ -241,16 +231,15 @@ export class MonitorTool extends Tool {
           tail_lines: { type: 'number', description: '可选：启动时跳过前 N 行不推送（默认 0，即全推）' },
           timeout: { type: 'number', description: '可选：命令运行多少 ms 后自动 kill（默认 0 = 不限）' },
         },
-        required: ['command'],
       },
+      validateInput: input => ({ valid: Boolean(input.command?.trim() || input.task_id?.trim()), errors: ['传入 command 或 task_id'] }),
       isReadOnly: () => false,
       isDestructive: () => false,
       isConcurrencySafe: () => true,
     })
-    this.getPush = pushSteering
   }
 
-  async execute(input) {
+  async execute(input, ctx = {}) {
     const command = String(input.command || '').trim()
     const taskId = input.task_id ? String(input.task_id).trim() : null
     if (!command && !taskId) return '缺少参数：要给新命令加监控请传 command；要盯已有后台任务请传 task_id'
@@ -258,9 +247,8 @@ export class MonitorTool extends Tool {
     const timeout = clampInt(input.timeout, 0, 24 * 3600 * 1000, 0)
     const pattern = input.pattern ? String(input.pattern) : null
 
-    const push = (() => {
-      try { return this.getPush?.() || null } catch { return null }
-    })()
+    const push = ctx.notifyTask
+    if (typeof push !== 'function') throw new Error('当前调用没有可接收 Monitor 通知的 Agent')
 
     // 坑 1（去重）：给了 task_id 且该 task 已在被 monitor → 复用，不重推
     if (taskId) {
@@ -279,7 +267,7 @@ export class MonitorTool extends Tool {
     let task
     if (command) {
       try {
-        task = startBackgroundBash(command, { timeout, cwd: this.ctx?.cwd || process.cwd() })
+        task = startBackgroundBash(command, { timeout, cwd: ctx.cwd || process.cwd() })
       } catch (e) {
         return `Monitor 启动失败：${e.message}`
       }
@@ -306,13 +294,8 @@ export class MonitorTool extends Tool {
     ]
     if (pattern) lines.push(`  pattern: ${pattern}`)
     if (tailLines > 0) lines.push(`  tail_lines: ${tailLines}（前 ${tailLines} 行不推送）`)
-    if (push) {
-      lines.push('推送模式：stdout/stderr 每出一行（或匹配 pattern 的行）就会作为 <task_notification> 注入。')
-      lines.push(`上限：单批 ${MAX_LINES_PER_PUSH} 行 / 累计 ${MAX_TOTAL_LINES} 行，到顶自动停止并提示。`)
-    } else {
-      lines.push('降级模式：当前环境没有注入通道，输出只累积不推送。')
-      lines.push(`请用 BashOutput(task_id="${task.taskId}") 增量读（不会重复读同一段），KillShell 终止。`)
-    }
+    lines.push('匹配的输出将作为 <task_notification> 投递到发起监控的会话。')
+    lines.push(`上限：单批 ${MAX_LINES_PER_PUSH} 行 / 累计 ${MAX_TOTAL_LINES} 行，到顶自动停止并提示。`)
     lines.push('任务退出时会自动推送一条结束通知。')
     return lines.join('\n')
   }

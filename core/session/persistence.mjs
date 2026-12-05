@@ -169,10 +169,24 @@ const MAX_CLEARED_FILES = 50
 //（不删，万一迁移逻辑有 bug 还能找回；/trash 里也能看到）。
 // ─────────────────────────────────────────────────────────────────────────
 
+export function sessionContextMetadata(agent) {
+  return {
+    context: agent?.getLastPromptTokens?.() ?? 0,
+    contextApprox: agent?.isApproxPromptTokens?.() === true,
+  }
+}
+
+export function restoreSessionContext(agent, data) {
+  const tokens = data.context ?? data.lastPromptTokens
+  if (Number.isFinite(tokens) && tokens >= 0) {
+    agent.setLastPromptTokens?.(tokens, data.contextApprox === true)
+  }
+}
+
 /** 元数据字段：这些进首行，不进消息流。 */
 const META_FIELDS = [
   'sessionId', 'title', 'savedAt', 'omitClaudeMd', 'todos',
-  'tokenUsage', 'lastPromptTokens', 'createdAt', 'projectId',
+  'tokenUsage', 'lastPromptTokens', 'context', 'contextApprox', 'createdAt', 'projectId',
   'branchedFrom', 'branchedAt', 'display',
   'providerId', 'model', 'thinking', 'thinkingEffort', 'research_mode',
   'workspacePath', 'updatedAt',
@@ -296,14 +310,16 @@ export class SessionStore {
    * @param {object} message 一条消息（原样 JSON 序列化）
    * @returns {boolean} 写入成功与否（失败不抛，调用方多数场景不该被落盘拖垮）
    */
-  append(sid, message) {
+  append(sid, message, initialMeta = {}) {
     const f = this._path(sid)
     try {
       let line
       try { line = JSON.stringify(message) } catch { return false }
       if (!existsSync(f)) {
         // 首次落盘：先补一个最小 meta 行，否则 load 时首行会被当成消息
-        writeFileSync(f, JSON.stringify({ __meta: true, sessionId: sid, savedAt: new Date().toISOString() }) + '\n', 'utf-8')
+        const { lines } = this._toLines(sid, { savedAt: new Date().toISOString(), ...initialMeta, sessionId: sid, messages: [message] })
+        writeFileSync(f, lines, 'utf-8')
+        return true
       }
       const fd = openSync(f, 'r')
       let needsNewline = false

@@ -70,23 +70,16 @@ export function startBackgroundBash(command, { timeout = 0, cwd = process.cwd() 
 
   proc.on('close', (code) => {
     if (timer) clearTimeout(timer)
-    if (task.isTerminal()) return
     task.exitCode = code
-    task.complete({ exitCode: code, output_len: task.output.length })
-    // 进程退出：通知 sink flush 尾部半行。放在 complete 之后 ——
-    // sink 触发时 task 已是终态，工具据此发「任务已结束」通知。
-    if (task._closeListeners) {
-      const ls = task._closeListeners; task._closeListeners = []
-      for (const cb of ls) { try { cb() } catch {} }
-    }
+    if (!task.isTerminal()) task.complete({ exitCode: code, output_len: task.output.length })
+    const listeners = task._closeListeners || []
+    task._closeListeners = []
+    for (const cb of listeners) { try { cb() } catch {} }
+    sinks.clear()
   })
   proc.on('error', (e) => {
     if (timer) clearTimeout(timer)
     if (!task.isTerminal()) task.fail(e.message)
-    if (task._closeListeners) {
-      const ls = task._closeListeners; task._closeListeners = []
-      for (const cb of ls) { try { cb() } catch {} }
-    }
   })
 
   // 推式通道出口：Monitor 工具经 attachOutputSink 挂消费者。

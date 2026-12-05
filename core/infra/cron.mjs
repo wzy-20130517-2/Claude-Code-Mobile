@@ -119,14 +119,14 @@ function readFile() {
     if (!existsSync(FILE)) return { tasks: [] }
     const d = JSON.parse(readFileSync(FILE, 'utf-8'))
     if (!d || !Array.isArray(d.tasks)) return { tasks: [] }
-    return { tasks: d.tasks.filter(t => t && typeof t.id === 'string' && typeof t.cron === 'string' && typeof t.prompt === 'string' && typeof t.createdAt === 'number' && parseCronExpression(t.cron)) }
+    return { tasks: d.tasks.filter(t => t && typeof t.id === 'string' && typeof t.cron === 'string' && typeof t.prompt === 'string' && typeof t.createdAt === 'number' && (t.atMs ? Number.isFinite(t.atMs) : parseCronExpression(t.cron))) }
   } catch { return { tasks: [] } }
 }
 
 function writeFile(tasks) {
   try {
     mkdirSync(DIR, { recursive: true })
-    const clean = tasks.map(t => ({ id: t.id, cron: t.cron, prompt: t.prompt, createdAt: t.createdAt, ...(t.lastFiredAt ? { lastFiredAt: t.lastFiredAt } : {}), ...(t.recurring ? { recurring: true } : {}) }))
+    const clean = tasks.map(t => ({ id: t.id, cron: t.cron, prompt: t.prompt, createdAt: t.createdAt, ...(t.atMs ? { atMs: t.atMs } : {}), ...(t.sessionId ? { sessionId: t.sessionId } : {}), ...(t.lastFiredAt ? { lastFiredAt: t.lastFiredAt } : {}), ...(t.recurring ? { recurring: true } : {}) }))
     writeFileSync(FILE, JSON.stringify({ tasks: clean }, null, 2))
   } catch {}
 }
@@ -158,7 +158,7 @@ export function listCronTasks() {
  * cron 能表达的东西（它要的是「现在 + 1200 秒」这个绝对时刻）。
  * 传了 atMs 就忽略 cron 的解析与计算，任务本身仍是一次性的。
  */
-export function addCronTask({ cron, prompt, recurring = true, durable = false, atMs = null }) {
+export function addCronTask({ cron, prompt, recurring = true, durable = false, atMs = null, sessionId = null }) {
   // atMs 路径：不需要 cron 表达式，直接落一个绝对时刻
   if (atMs !== null && atMs !== undefined) {
     const when = Number(atMs)
@@ -175,6 +175,7 @@ export function addCronTask({ cron, prompt, recurring = true, durable = false, a
       createdAt: Date.now(),
       recurring: false,
       atMs: when,
+      sessionId,
     }
     if (durable) {
       const file = readFile()
@@ -192,7 +193,7 @@ export function addCronTask({ cron, prompt, recurring = true, durable = false, a
   if (!prompt || !String(prompt).trim()) throw new Error('prompt 不能为空')
   if (listCronTasks().length >= MAX_JOBS) throw new Error(`任务已满（${MAX_JOBS} 个），先删再建`)
   if (computeNextCronRun(cron) === null) throw new Error(`cron 一年内无匹配: ${cron}`)
-  const t = { id: randomUUID().slice(0, 8), cron: String(cron).trim(), prompt: String(prompt), createdAt: Date.now(), recurring: !!recurring }
+  const t = { id: randomUUID().slice(0, 8), cron: String(cron).trim(), prompt: String(prompt), createdAt: Date.now(), recurring: !!recurring, sessionId }
   if (durable) {
     const file = readFile()
     file.tasks.push(t)
@@ -215,7 +216,16 @@ function formatDelay(ms) {
   return rm ? `${h} 小时 ${rm} 分后` : `${h} 小时后`
 }
 
+export function armScheduledWakeup(id, atMs) {
+  const task = sessionTasks.get(id)
+  if (!task) return false
+  task.atMs = atMs
+  nextFireAt.set(id, atMs)
+  return true
+}
+
 export function deleteCronTask(id) {
+  nextFireAt.delete(id)
   if (sessionTasks.delete(id)) return true
   const file = readFile()
   const n = file.tasks.filter(t => t.id !== id)
@@ -224,16 +234,17 @@ export function deleteCronTask(id) {
   return true
 }
 
-// ---------- 调度器（30秒一 tick，到点调 onFire(prompt, task)） ----------
+// onFire 返回 false 时，任务保持待执行，直到宿主可接收。
 const nextFireAt = new Map() // id -> ms
 const inFlight = new Set()
 
-export function cronCheck(now = Date.now(), onFire) {
+export function cronCheck(now = Date.now(), onFire, { manualOneShots = new Set() } = {}) {
   const fired = []
   for (const t of listCronTasks()) {
+    if (manualOneShots.has(t.id) || inFlight.has(t.id)) continue
     const isSession = !t.durable
-    let next = nextFireAt.get(t.id)
-    if (next === undefined) {
+    let next = nextFireAt.get(t.id) ?? t.atMs
+    if (next == null) {
       if (t.recurring) {
         // ⚠ 补跑防护（2026-09-13 修正）：防的是「错过多次一拥而上」，不是「错过一次也扔掉」。
         //
@@ -264,24 +275,26 @@ export function cronCheck(now = Date.now(), onFire) {
       }
       nextFireAt.set(t.id, next)
     }
-    if (now < next || inFlight.has(t.id)) continue
+    if (now < next) continue
     inFlight.add(t.id)
-    try { onFire(t.prompt, t) } catch {}
-    fired.push(t)
-    if (t.recurring) {
-      // 循环：从 now 重算下次
+    try {
+      if (onFire(t.prompt, t) === false) continue
+      fired.push(t)
+      if (!t.recurring) {
+        deleteCronTask(t.id)
+        continue
+      }
       nextFireAt.set(t.id, computeNextCronRun(t.cron, now) ?? Infinity)
       if (!isSession) {
         const file = readFile()
         const f = file.tasks.find(x => x.id === t.id)
         if (f) { f.lastFiredAt = now; writeFile(file.tasks) }
       }
-    } else {
-      // 一次性：触发后删
-      nextFireAt.delete(t.id)
-      deleteCronTask(t.id)
+    } catch {
+      // 宿主未接收，保留该任务供下一次调度重试。
+    } finally {
+      inFlight.delete(t.id)
     }
-    inFlight.delete(t.id)
   }
   return fired
 }
@@ -303,9 +316,9 @@ export function missedOneShots(now = Date.now()) {
   return out
 }
 
-export function startCronScheduler(onFire, intervalMs = 30000) {
+export function startCronScheduler(onFire, intervalMs = 1000, options = {}) {
   if (process.env.CLAUDE_CODE_DISABLE_CRON) return null
-  const timer = setInterval(() => cronCheck(Date.now(), onFire), intervalMs)
+  const timer = setInterval(() => cronCheck(Date.now(), onFire, options), intervalMs)
   if (timer.unref) timer.unref()
   return timer
 }

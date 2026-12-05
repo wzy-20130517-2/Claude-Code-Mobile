@@ -49,8 +49,8 @@ import { TodoWriteTool, WebFetchTool, AskUserSimpleTool } from './core/tools/ext
 import { CompactService } from './core/session/compact.mjs'
 import { backupBeforeCompact, listCompactTrash, readCompactTrash, deleteCompactTrash, restoreCompactTrash, TRASH_DIR } from './core/session/compact-trash.mjs'
 import { maybeExtractMemory, getAutoMemStatus, setAutoMemEnabled, markMainWroteMemory } from './core/agent/auto-memory.mjs'
-import { autoCompact, getTokenLimit, getMaxContext, setMaxContext, getCachePolicy, setTokenLimit, setMessageLimit, getContextWaterLevel } from './core/session/auto-compact.mjs'
-import { ClaudeMdLoader, SessionStore } from './core/session/persistence.mjs'
+import { autoCompact, getTokenLimit, getMaxContext, setMaxContext, getCachePolicy, setTokenLimit, setMessageLimit, getContextWaterLevel, setCompactWarningPrinter } from './core/session/auto-compact.mjs'
+import { ClaudeMdLoader, SessionStore, sessionContextMetadata, restoreSessionContext } from './core/session/persistence.mjs'
 import { setupAutoSession, DEFAULT_AUTOSAVE_INTERVAL_MS as SESSION_AUTOSAVE_INTERVAL_MS } from './core/session/session-auto.mjs'
 
 import { GitStatusTool, GitDiffTool, GitLogTool, GitCommitTool, GitAddTool } from './core/infra/git.mjs'
@@ -70,7 +70,7 @@ import { LspTool } from './core/tools/lsp.mjs'
 import { MonitorTool } from './core/tools/tools-monitor.mjs'
 import { CronCreateTool, CronListTool, CronDeleteTool, ScheduleWakeupTool } from './core/tools/tools-cron.mjs'
 import { EnterWorktreeTool, ExitWorktreeTool, getWorktreeState } from './core/tools/tools-worktree.mjs'
-import { startCronScheduler, missedOneShots, deleteCronTask } from './core/infra/cron.mjs'
+import { startCronScheduler, missedOneShots } from './core/infra/cron.mjs'
 import { runNonInteractive } from './core/infra/noninteractive.mjs'
 import { killAllChildren } from './core/infra/pty.mjs'
 import { DATA_DIR, migrateLegacyData, resolveConfigPath, HOOKS_PATH, MCP_PATH, PROJECT_DIR } from './core/infra/paths.mjs'
@@ -774,7 +774,13 @@ async function main() {
   let config = loadConfig()
   // 所有异步外部提示都通过这个通道；全屏模式建立后改指向固定 body，
   // 避免 process.stderr/stdout 的多行错误把光标写进底部输入框。
-  let safePrintAbove = (text) => process.stderr.write(text)
+  const pendingScreenNotices = []
+  const safePrintAbove = (text) => {
+    try {
+      if (fsSession) fsSession.writeNotice(text)
+      else pendingScreenNotices.push(String(text))
+    } catch (e) { crashLog('screen-notice', e) }
+  }
   // 这三个被 3500+ 行的顶层重新赋值（safePrintAbove/updateFsStatus 等）引用，
   // 必须在使用前声明，否则模块加载即 TDZ 崩溃。
   let processing = false
@@ -870,8 +876,7 @@ async function main() {
         : (timeoutMs > 0 ? `建连超时(${Math.round(timeoutMs / 1000)}s)` : '连接中断')
       const msg = `${C.yellow}⟳ ${what}，第 ${attempt}/${maxRetries} 次重试`
         + `（${Math.round(delayMs / 1000)}s 后）${C.reset}\n`
-      try { safePrintAbove(msg) }
-      catch { try { process.stderr.write(msg) } catch {} }
+      safePrintAbove(msg)
     },
     // key 切换时给用户一个可见提示（额度耗尽自动换号，不静默）
     onKeySwitch: ({ from, to, toIndex, reason, remaining }) => {
@@ -890,8 +895,7 @@ async function main() {
       // 打出来纯噪音。只有失败切换（额度耗尽/报错）才需要让用户知道。
       if (reason === 'rotate') return
       const msg = `${C.yellow}⇄ API key 切换: ${from} → ${to}（剩余可用 ${remaining} 个）${C.reset}\n${C.dim}  原因: ${reason}${C.reset}\n`
-      try { safePrintAbove(msg) }
-      catch { try { process.stderr.write(msg) } catch {} }
+      safePrintAbove(msg)
     },
   })
   // 识图：当前 Provider 开启 vision 时用当前模型；关闭时必须用备用识图 Provider。
@@ -979,9 +983,7 @@ async function main() {
     messages: agent.getHistory(),
     todos,
     tokenUsage: agent.getTokenUsage(),
-    // 存最近一次 API 返回的 prompt_tokens：重启后直接用这个真值显示上下文占用，
-    // 比本地估算准得多（估算对中文误差大，还曾把 47% 算成 138%）。
-    lastPromptTokens: agent.getLastPromptTokens?.() || 0,
+    ...sessionContextMetadata(agent),
     // 【必须存】不然 /new nomemory 开的会话一旦 Ctrl+X 重启就变回正常加载，
     // 用户会以为是「设了没生效」。/resume 也靠它还原。
     // 删 /incognito 时这个字段被一起删掉了，名字没跟着换过来 —— 别再漏。
@@ -997,7 +999,7 @@ async function main() {
    * 由 saveSession() 统一覆盖写首行。
    */
   const appendMessage = (msg) => {
-    try { sessionStore.append(sessionId, msg) } catch { /* 落盘失败不拦对话 */ }
+    try { sessionStore.append(sessionId, msg, { title: sessionTitle, omitClaudeMd, ...sessionContextMetadata(agent) }) } catch { /* 落盘失败不拦对话 */ }
   }
 
   // ── 共享 logger（各模块的统一出口）──────────────────────────
@@ -1010,15 +1012,14 @@ async function main() {
   // 这个 logger **绝不再加一层** —— 曾因此打出 `[Compact] [Compact] 摘要失败`
   //（2026-09-13 修）。
   //
-  // 【动态判断】fsSession/emit 都是 let，创建时机晚于本 logger。
-  // 所以方法体里每次调用时现查，构造时判断会拿到 null（白修）。
   const moduleLogger = {
-    log: (t) => { try { if (fsSession) emit(`${t}\n`); else process.stderr.write(`${t}\n`) } catch {} },
-    info: (t) => { try { if (fsSession) emit(`${C.dim}${t}${C.reset}\n`); else process.stderr.write(`${t}\n`) } catch {} },
-    warn: (t) => { try { if (fsSession) emit(`${C.yellow}${t}${C.reset}\n`); else process.stderr.write(`${t}\n`) } catch {} },
-    error: (t) => { try { if (fsSession) emit(`${C.red}${t}${C.reset}\n`); else process.stderr.write(`${t}\n`) } catch {} },
+    log: (t) => safePrintAbove(t),
+    info: (t) => safePrintAbove(`${C.dim}${t}${C.reset}`),
+    warn: (t) => safePrintAbove(`${C.yellow}${t}${C.reset}`),
+    error: (t) => safePrintAbove(`${C.red}${t}${C.reset}`),
   }
 
+  setCompactWarningPrinter(text => moduleLogger.warn(text))
   const permManager = new PermissionManager()
   const hookManager = new HookManager(HOOKS_PATH, moduleLogger)
   // SessionStart 的 source 字段（对齐官方 schema：startup / resume / clear / compact / fork）。
@@ -1096,7 +1097,7 @@ async function main() {
   registry.register(new UserInputHistoryTool(inputHistory))
   // 不提供 Restart 工具：AI 自动重启会把本轮正文截掉，用户看不到改了什么。
   // 重启统一由用户 Ctrl+X 触发。
-  registry.register(new MemoryTool())
+  registry.register(new MemoryTool(null, 'CLAUDE.md', () => !omitClaudeMd))
   registry.register(new TavilySearchTool())
   // Hashline 工具集（行锚点验证编辑）
   registry.register(new HashlineReadTool())
@@ -1110,17 +1111,12 @@ async function main() {
   // ScheduleWakeup：结束本轮、释放进程、到点再唤醒。
   // 与 EnterWatch 的区别：watch 是 agent 内循环一直占着进程（手机端屏幕常亮、
   // CPU 空转、电池狂掉），这个睡着的这段时间进程是空闲的。
-  // 传 getAgent 闭包：工具要置位 agent._wakeupScheduled，让主循环本轮结束。
-  // agent 在 850 行声明为 null、之后才赋值，闭包求值发生在工具执行时（那时已有值）。
-  registry.register(new ScheduleWakeupTool({ getAgent: () => agent }))
+  registry.register(new ScheduleWakeupTool())
   // 智能工作流工具集（ApplyPatch / Test / Diagnostics / RepoMap / Symbols / SafeRename）
   registry.register(new ApplyPatchTool(multiUndo))
   registry.register(new TestTool())
   registry.register(new DiagnosticsTool())
   registry.register(new LspTool())
-  // Monitor：后台命令输出推式通知（官方同名工具对齐）。
-  // 会 spawn 长驻进程，非只读，不进 PLAN_ALLOWED。
-  registry.register(new MonitorTool())
   registry.register(new RepoMapTool())
   registry.register(new SymbolsTool())
   registry.register(new SafeRenameTool(multiUndo))
@@ -1128,7 +1124,7 @@ async function main() {
   // 识图 / 截屏（Shizuku rish + vision）
   registry.register(new ViewImageTool())
   registry.register(new ViewVideoTool())
-  for (const T of PHONE_TOOLS) registry.register(new T())
+  for (const T of PHONE_TOOLS) registry.register(new T({ logger: moduleLogger }))
   registry.register(new ScreencapTool())
   registry.register(new ImageGenTool())
   // 以文找图（Pexels 图库）
@@ -1196,36 +1192,26 @@ async function main() {
   // compact.mjs 的消息自带 `[Compact] `，moduleLogger 不再加层。
   const compactService = new CompactService({ api, logger: moduleLogger, policy:{ ...(config.compaction || {}), maxContextTokens:config.maxContextTokens || 1000000 } })
 
-  // 定时任务调度（仿官方 cron：30秒一 tick，到点把 prompt 注入对话）
-  // pendingInputs/processInput 在后面定义，这里先声明接到 later 段
-  let cronTimer = null
   const initCronScheduler = () => {
-    // 启动时：错过的一次性任务拼通知问用户（官方行为）
-    try {
-      const missed = missedOneShots()
-      for (const t of missed) {
-        pendingInputs.push(`【定时任务错过】任务 ${t.id}（${t.cron}）在 CLI 未运行时错过了触发时间。内容：${t.prompt}。现在要执行一次吗？回"执行"则跑，删掉用 CronDelete ${t.id}。`)
-        try { taskState.setQueueLength(pendingInputs.length) } catch {}
-      }
-      if (missed.length > 0) process.stdout.write(`${C.dim}[定时任务] ${missed.length} 个任务在未运行时错过，已入队列${C.reset}\n`)
-    } catch {}
-    cronTimer = startCronScheduler((prompt, task) => {
-      try {
-        const tag = `【定时任务 ${task.id}】${prompt}`
-        if (processing) {
-          pendingInputs.push(tag)
-          try { taskState.setQueueLength(pendingInputs.length) } catch {}
-          process.stdout.write(`${C.dim}[定时任务] ${task.id} 到点，已入队列${C.reset}\n`)
-        } else {
-          process.stdout.write(`${C.dim}[定时任务] ${task.id} 到点，开始执行${C.reset}\n`)
-          processInput(tag)
-        }
-        // 一次性任务触发后删除（cronCheck 里已删，这里只清显示）
-        if (!task.recurring) { try { deleteCronTask(task.id) } catch {} }
-      } catch (e) {
-        try { process.stdout.write(`${C.dim}[定时任务] 触发失败：${e.message}${C.reset}\n`) } catch {}
-      }
-    })
+    if (process.env.CLAUDE_CODE_DISABLE_CRON) return
+    const missed = missedOneShots().filter(task => !task.sessionId || task.sessionId === sessionId)
+    const manualOneShots = new Set(missed.map(task => task.id))
+    for (const task of missed) {
+      pendingInputs.push(`【定时任务错过】任务 ${task.id}（${task.cron}）在 CLI 未运行时错过了触发时间。内容：${task.prompt}。请询问是否现在执行。`)
+    }
+    if (missed.length) {
+      taskState.setQueueLength(pendingInputs.length)
+      moduleLogger.info(`[定时任务] ${missed.length} 个任务在未运行时错过，已入队列`)
+    }
+    startCronScheduler((prompt, task) => {
+      if (processing || queueSuspended || pendingInputs.length || rl.line || pendingMultiline) return false
+      if (task.sessionId && task.sessionId !== sessionId) return false
+      const goal = goalSnapshot(sessionId)
+      moduleLogger.info(`[定时任务] ${task.id} 到点，开始执行`)
+      void processInput(`【定时任务 ${task.id}】${prompt}`, { systemInput: true, goalDrive: goal?.isActive === true })
+        .catch(error => moduleLogger.error(`[定时任务] ${task.id} 执行失败：${error.message}`))
+      return true
+    }, 1000, { manualOneShots })
   }
 
 
@@ -1234,20 +1220,12 @@ async function main() {
   // 实测 2927ms（playwright 那个最慢），占冷启动总耗时的 83%。
   // 现在改成后台加载：就绪后补注册工具并同步进 agent.tools；
   // 真要调 MCP 工具时由 ensureMcpReady() 兜底等待。
-  const mcpClient = new MCPClient()
+  const mcpClient = new MCPClient({ logger: moduleLogger })
   // 用属性访问而非解构重命名（const { Tool: X }）：
   // 等价，且不触发旧版重启预检对解构 propertyName 的误判。
   const McpToolsModule = await import('./core/tools/tools.mjs')
   const McpBaseTool = McpToolsModule.Tool
-  // MCP 的提示是异步到达的：那时 emit（输出间接层）通常已就位，
-  // 全屏模式下要写进 body 而不是直冲 stdout，否则会打乱固定布局。
-  // emit 还没定义时退回 stdout。
-  const mcpNotify = (text) => {
-    try {
-      if (typeof emit === 'function') { emit(text); return }
-    } catch { /* emit 尚未初始化（TDZ）→ 落到 stdout */ }
-    process.stdout.write(text)
-  }
+  const mcpNotify = safePrintAbove
   let mcpReadyResolved = false
   /**
    * 把 mcpClient 当前的工具清单同步进 registry。
@@ -1475,7 +1453,8 @@ async function main() {
 
   // 统一权限回调（真正读 permissions.json + 模式）
   // Bash 不向用户弹 y/N，直接执行（2026-09-26：原高危二次确认机制已删）
-  const onPermissionRequest = async (tool, input) => {
+  const onPermissionRequest = async (tool, input, { cwd = process.cwd() } = {}) => {
+    const denyOutput = (text) => { try { safePrintAbove(`${C.yellow}${text}${C.reset}\n`) } catch {} }
     const name = tool?.name || tool
     // Bash：仍不放任意放行 —— 必须过 resolve()。
     //
@@ -1485,9 +1464,9 @@ async function main() {
     // 现在放行逻辑仍然宽松（Bash 不在装饰工具表里，default/acceptEdits 都会
     // 走到最后 return true），但 plan 和危险判定这两道硬约束终于接上了。
     if (name === 'Bash') {
-      const r = permManager.resolve(name, input || {}, tool, agent?.cwd || process.cwd())
+      const r = permManager.resolve(name, input || {}, tool, cwd)
       if (!r.allowed) {
-        try { process.stderr.write(`\x1b[33m⊘ 拒绝 Bash: ${r.reason || ''}\x1b[0m\n`) } catch {}
+        denyOutput(`⊘ 拒绝 Bash: ${r.reason || ''}`)
         return false
       }
       return true
@@ -1495,15 +1474,22 @@ async function main() {
     // 传 tool 实例进去：破坏性判定是看**参数**的（ExitWorktree 只有 remove 才破坏），
     // 只传名字的话 plan 模式没法区分「切目录」和「删目录」。
     const r = permManager.resolve(name, input || {}, tool)
-    if (r.allowed) return true
+    if (r.allowed) {
+      if (name !== 'Monitor' || !input?.command) return true
+      const shell = permManager.resolve('Bash', input, registry.get('Bash'), cwd)
+      if (!shell.allowed) denyOutput(`⊘ 拒绝 Monitor: ${shell.reason || ''}`)
+      return shell.allowed
+    }
     if (r.needAsk) {
       // 其他工具的 needAsk 也不等人：直接拒绝，返回原因（避免无人值守卡住）
-      try { process.stderr.write(`\x1b[33m⊘ 需确认但已跳过人机: ${name} (${r.reason || ''})\x1b[0m\n`) } catch {}
+      denyOutput(`⊘ 需确认但已跳过人机: ${name} (${r.reason || ''})`)
       return false
     }
-    try { process.stderr.write(`\x1b[33m⊘ 拒绝 ${name}: ${r.reason || ''}\x1b[0m\n`) } catch {}
+    denyOutput(`⊘ 拒绝 ${name}: ${r.reason || ''}`)
     return false
   }
+
+  registry.register(new MonitorTool())
 
   // 子 Agent 工具（支持 .claude/agents 自定义类型）
   registry.register(new AgentStatusTool())
@@ -1536,6 +1522,7 @@ async function main() {
     // （禁改某目录、写前格式化…）对子 Agent **完全不生效** —— 子 Agent 能绕过去，
     // 这是权限漏洞。顺带也才有 SubagentStart / SubagentStop 两个生命周期事件。
     hookManager,
+    logger: moduleLogger,
     // bgIsolation：后台子 Agent 默认不许直接改主工作区（见 bgIsolation 注释）。
     bgIsolation,
   }))
@@ -1838,9 +1825,6 @@ async function main() {
     maxContext: getMaxContext() || 0,
     version: CLI_VERSION,
   })
-  // 从存档恢复的上次 API prompt_tokens。首次回复前用它显示上下文占用，
-  // 比本地估算准（估算对中文误差极大）。
-  let restoredPromptTokens = 0
   // 上一次 API 返回的 prompt_tokens，用于检测骤降（多 key 轮换导致上游换缓存/截断）
   let _prevApiTokens = 0
   // 只有真实 API key 轮换才显示「↓换key」。上下文压缩、用户 /compact、
@@ -2213,16 +2197,17 @@ async function main() {
     maxTurns: deepMode.getMaxTurns(),
     undoStore: multiUndo,  // 传入 undoStore 支持 group 撤销
     logger: moduleLogger,  // [Hook]/[Trace] 的警告走统一出口，不直写 stdout
+    onTaskNotification: scheduleTaskNotification,
     // 热读 config.stream，默认 true；/config stream off 立即生效
     useStream: () => config.stream !== false,
     onTurnLimitApproaching: (turns, max) => {
       const msg = `${C.yellow}⚠ 轮数提醒${C.reset} 已执行 ${turns}/${max} 轮。AI 会先自查是否在空转：有实质进展会自动进 deep 模式继续，空转则收尾汇报；也可手动 ${C.claude}/deep${C.reset}。`
-      try { safePrintAbove(msg + '\n') } catch { try { process.stdout.write(msg + '\n') } catch {} }
+      safePrintAbove(msg)
     },
     // 自动续轮提示（agent.mjs 到 maxTurns 自动续，最多 3 次）
     onAutoContinue: (n, max) => {
       const msg = `${C.yellow}⚠ 自动续轮${C.reset} 第 ${n}/${max} 次 —— Ctrl+C 可停。`
-      try { safePrintAbove(msg + '\n') } catch { try { process.stdout.write(msg + '\n') } catch {} }
+      safePrintAbove(msg)
     },
     // 每个 turn 结束就把这一段发回 QQ（用户要求「按 turn 发」）。
     // 不这么切的话，一次 run 里十几个 turn 的正文会攒成一坨巨长消息。
@@ -2828,7 +2813,7 @@ async function main() {
       // epoch 不匹配（run 已被新一轮取代）也不能静默吞错误——至少落日志+stderr
       if (agent.runEpoch !== runEpoch) {
         recordError('agent-stale', e)
-        try { process.stderr.write(`\n${C.red}[后台运行出错] ${String(e?.message || e)}${C.reset}\n`) } catch {}
+        try { safePrintAbove(`\n${C.red}[后台运行出错] ${String(e?.message || e)}${C.reset}\n`) } catch {}
         return
       }
       apiErrorReported = true
@@ -2915,24 +2900,21 @@ async function main() {
     try { st = getWorktreeState(sessionId) } catch { return }
     if (!st || !st.worktreePath) return
     if (!existsSync(st.worktreePath)) {
-      try { process.stderr.write(`${C.yellow}⚠ 上次的 worktree 已不存在：${st.worktreePath}\n  已留在当前目录，隔离未恢复。${C.reset}\n`) } catch {}
+      moduleLogger.warn(`上次的 worktree 已不存在：${st.worktreePath}\n  已留在当前目录，隔离未恢复。`)
       return
     }
     agent.cwd = st.worktreePath
     agent.isolation = { root: st.worktreePath, parent: st.repoRoot, label: '本会话' }
-    try { process.stderr.write(`${C.dim}已恢复到 worktree：${st.worktreePath}（隔离生效中）${C.reset}\n`) } catch {}
+    moduleLogger.info(`已恢复到 worktree：${st.worktreePath}（隔离生效中）`)
   }
   if (resumed) {
-    // 恢复上次的 API prompt_tokens 真值：状态行优先用它，不再靠本地估算。
-    // 估算对中文误差极大（曾把 47% 算成 138%），而这个是 API 实际返回的数字。
-    if (Number.isFinite(resumed.lastPromptTokens) && resumed.lastPromptTokens > 0) {
-      restoredPromptTokens = resumed.lastPromptTokens
-    }
     sessionTitle = resumed.title || null
     // 恢复 sessionId 到原会话 ID，避免重启后 randomUUID 生成新 ID 导致旧会话被遗弃
     if (resumed.sessionId) sessionId = resumed.sessionId
     syncSessionCacheKey()   // 缓存键跟着会话走（Codex 同款行为）
     omitClaudeMd = resumed.omitClaudeMd === true
+    agent.sessionId = sessionId
+    restoreSessionContext(agent, resumed)
     // 恢复待办：原来 todos 只存不读，重启后待办常驻区一片空白，
     // 用户回到终端根本看不出任务做到哪、做没做完（这是他反复反馈的点）。
     if (Array.isArray(resumed.todos) && resumed.todos.length) {
@@ -2960,9 +2942,9 @@ async function main() {
       const ent = registry.get('EnterWorktree')
       const payload = cliWorktree ? { name: cliWorktree } : {}
       const r = await ent.run(payload, { cwd: agent.cwd || process.cwd() })
-      process.stdout.write(`${C.dim}${r}${C.reset}\n`)
+      safePrintAbove(`${C.dim}${r}${C.reset}\n`)
     } catch (e) {
-      process.stderr.write(`${C.yellow}--worktree 失败：${e?.message || String(e)}${C.reset}\n`)
+      moduleLogger.warn(`--worktree 失败：${e?.message || String(e)}`)
     }
   }
   //
@@ -3091,12 +3073,12 @@ async function main() {
       // 成功不打字：是用户自己 /keepalive auto on 开的，每次启动汇报一遍纯噪音。
       // 状态随时可用 /keepalive 查。
     } catch {
-      process.stdout.write(`${C.yellow}⚠ 自动保活启动失败（检查 termux-api / ffmpeg；详情 /keepalive）${C.reset}\n`)
+      safePrintAbove(`${C.yellow}⚠ 自动保活启动失败（检查 termux-api / ffmpeg；详情 /keepalive）${C.reset}\n`)
     }
   }
   if (!mainWake) {
     // 只留一行：细节（原因/影响）用 /keepalive 查，启动时铺三行太吵
-    process.stdout.write(`${C.yellow}⚠ wake-lock 失败，息屏可能被冻结（详情 /keepalive）${C.reset}\n`)
+    safePrintAbove(`${C.yellow}⚠ wake-lock 失败，息屏可能被冻结（详情 /keepalive）${C.reset}\n`)
   }
 
 
@@ -3213,7 +3195,7 @@ async function main() {
   // 在 handleCommand 入口统一归一化，一处覆盖所有调用路径。
   const COMMAND_ALIASES = {
     settings: 'config', provider: 'config', providers: 'config',
-    q: 'exit', ls: 'load', sessions: 'load',
+    q: 'exit', ls: 'loads', sessions: 'loads',
     reset: 'clear', cls: 'clear',
     // /usage 在官方 2.1.303 里是**正式命令**，aliases: ["cost", "stats"]。
     // CCM 原来是反的（usage → cost），于是 /usage 只给 token 数、拿不到会话统计。
@@ -3287,6 +3269,7 @@ async function main() {
     sessionId: () => sessionId,
     sessionTitle: () => sessionTitle,
     setSessionTitle: (t) => { sessionTitle = t },
+    runSelect: (opts) => runSelect({ rl, fsSession, ...opts }),
     sessionStore,
     saveSession: () => saveSession(),
     get agent() { return agent },
@@ -3298,6 +3281,8 @@ async function main() {
     newSessionId: () => randomUUID().slice(0, 8),
     setSessionId: (id) => {
       sessionId = id
+      agent.sessionId = id
+      subAgentTool.sessionId = id
       syncSessionCacheKey()
       // 跨会话注册表跟着会话走：/new /resume 之后，别的进程看到的应该是新会话。
       // 不更新的话，Web 端发来的消息会投进一个已经不存在的 sessionId 的 inbox。
@@ -3717,6 +3702,19 @@ ${prompt}`)
 
   // /replay —— 控制进入会话时是否显示历史（2026-10-03）
   const replayCommand = makeReplayCommand({ C, config, saveConfig })
+
+  const runEditor = (editor, file) => {
+    if (isNonInteractive() || !process.stdin.isTTY) throw new Error('编辑器需要交互式终端')
+    const wasRaw = process.stdin.isRaw
+    fsSession.stop()
+    process.stdin.setRawMode(false)
+    try {
+      execFileSync(editor, [file], { stdio: 'inherit', timeout: 30 * 60 * 1000 })
+    } finally {
+      process.stdin.setRawMode(wasRaw)
+      fsSession.start()
+    }
+  }
 
   const handleCommand = async (input, cmd, name, args) => {
     // args 一律归一成**数组**（按空白拆）。
@@ -4269,7 +4267,9 @@ ${prompt}`)
         return sessionCommands.save()
 
       case 'load':
-        return sessionCommands.load()
+        return await sessionCommands.load()
+      case 'loads':
+        return sessionCommands.loads()
 
       case 'resume': {
         // 实现搬到 core/cmd-queries.mjs 的 makeSessionCommands（2026-09-23）。
@@ -4471,7 +4471,7 @@ ${prompt}`)
           })(),
           sessionId,
           messageCount: agent?.getHistory?.()?.length ?? 0,
-          promptTokens: agent?.getLastPromptTokens?.() || restoredPromptTokens || 0,
+          promptTokens: agent?.getLastPromptTokens() || 0,
           maxContext: getMaxContext() || 0,
           cwd: process.cwd(),
           fullscreen: !!fsSession,
@@ -4857,7 +4857,7 @@ ${prompt}`)
           try { before = readFileSync(HOOKS_PATH, 'utf-8') } catch {}
           const editor = process.env.CCM_EDITOR || process.env.VISUAL || process.env.EDITOR || 'vi'
           try {
-            execFileSync(editor, [HOOKS_PATH], { stdio: 'inherit', timeout: 30 * 60 * 1000 })
+            runEditor(editor, HOOKS_PATH)
           } catch (e) {
             // 编辑器非零退出（vim 的 :cq、用户中断等）不代表文件坏了，
             // 仍然走下面的校验路径 —— 用户可能已经存过盘了。
@@ -4963,7 +4963,7 @@ ${prompt}`)
         writeFileSync(file, initial, 'utf-8')
         const editor = process.env.CCM_EDITOR || process.env.VISUAL || process.env.EDITOR || 'vi'
         try {
-          execFileSync(editor, [file], { stdio: 'inherit', timeout: 30 * 60 * 1000 })
+          runEditor(editor, file)
           const content = readFileSync(file, 'utf-8').trim()
           if (!content) return '编辑器内容为空，未发送'
           return { __editorInput: content }
@@ -5261,8 +5261,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
    * 表现为「提示乱飘」。走 emit 进 body，并立刻 flush 一帧确保重启前真的显示出来。
    */
   function emitRestart(text) {
-    try { emit(text) } catch { process.stdout.write(text) }
-    if (fsSession) { try { fsSession.flushRender() } catch {} }
+    safePrintAbove(text)
   }
 
   async function doRestart(reason) {
@@ -5350,7 +5349,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
     // 后台任务与多 Agent 观察（只读，不中止）
     'bg-list', 'bg-status', 'team', 'board', 'todos',
     // 会话与历史查看（只看不改）
-    'load', 'trace', 'errors', 'summary', 'away',
+    'loads', 'trace', 'errors', 'summary', 'away',
     // git 只读
     'diff',
   ])
@@ -5884,6 +5883,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
   fsSession = new FullscreenSession({
     readline: rl,
     welcomeLines,
+    onRenderError: (phase, error) => crashLog(`fullscreen-${phase}`, error),
     // 边框色照官方 utils/theme.ts 的 promptBorder：暗色主题是中灰 rgb(153,153,153)。
     // （getBorderColor() 默认返回 promptBorder；permission 蓝只在权限询问态用）
     borderColor: '\x1b[38;2;153;153;153m',
@@ -5978,6 +5978,8 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
   // 【2026-10-05】参数提示也移到 catalog（ARG_HINTS）。
   // 与描述同理：这些是数据不是逻辑，两端共用一份，避免漂移。
   fsSession.setCommands(slashCommands, commandDescriptions, rl.completers.subcommands, CATALOG_ARG_HINTS)
+  for (const notice of pendingScreenNotices.splice(0)) fsSession.writeNotice(notice)
+  process.on('exit', () => { try { fsSession.stop() } catch {} })
   fsSession.start()
   // ── 重启后的历史回放（2026-10-03）──
   // 对齐官方 REPL.tsx:1182（恢复的历史直接渲染上屏）：
@@ -6022,31 +6024,12 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
   // 高频调用安全：本函数内部有 300ms 防抖 + 内容去重。
   updateFsStatus = (force = false) => {
     if (!fsSession) return
-    // lastPromptTokens 来自 API 响应的 usage.prompt_tokens，第一次请求前是 0。
-    // 但那时上下文里已经有系统提示词 + CLAUDE.md + 恢复的历史了，显示 0% 是误导
-    // （用户反馈「显示 0%，不知道什么意思」）。
-    // 所以没有 API 数据时用本地估算（同 compact.mjs 的口径：字符数 / 4），
-    // 并在数字后标 ~ 表示是估算值。
-    // token 来源优先级：
-    //   1. 本次会话的 API 真值（agent.getLastPromptTokens）
-    //   2. 存档里上次会话的 API 真值（restoredPromptTokens）
-    //   3. 都没有 → 显示「—」，不做本地估算
-    //
-    // 为什么放弃估算：中文 token 数无法用字符数可靠推算，实测把 47% 算成 138%，
-    // 反复调系数都不对（÷4 基数 + CJK 加成会重复计入，分段计数又对不上运行时
-    // 的真实历史 —— 内存里 reasoning_content 是完整的，存档里被压成占位符）。
-    // 与其显示一个错得离谱的数字，不如用上次的真值，或者明说还没有数据。
-    const apiTokens = agent?.getLastPromptTokens?.() || 0
-    let used = apiTokens
-    let approx = false
-    if (used === 0 && restoredPromptTokens > 0) {
-      used = restoredPromptTokens
-      approx = true   // 标 ~ 表示这是上次会话的值，本轮还没实测
-    }
+    const used = agent?.getLastPromptTokens() || 0
+    const approx = agent?.isApproxPromptTokens() === true
     // 不再用 prompt_tokens 跌幅猜换 key：/compact 也会让 token 大幅下降，
     // 旧逻辑会把正常压缩误标成「↓换key」。这里只显示显式记录的真实切换。
     const dropped = !!lastKeySwitch
-    if (apiTokens > 0) _prevApiTokens = apiTokens
+    if (used > 0 && !approx) _prevApiTokens = used
     // 消费一次性事件，避免每次状态重绘都继续显示旧的换 key 标记。
     if (dropped) lastKeySwitch = null
     // 必须用 getMaxContext()（模型上下文窗口，如 1000000），
@@ -6238,7 +6221,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
           writeFileSync(dbgPath, '', 'utf-8')   // 超限清空，别无限涨
         }
         appendFileSync(dbgPath,
-          `${new Date().toISOString()} api=${apiTokens} used=${used} approx=${approx} ` +
+          `${new Date().toISOString()} api=${approx ? 0 : used} used=${used} approx=${approx} ` +
           `limit=${limit} pct=${pct} over=${used > limit} msgs=${agent?.getHistory?.()?.length ?? -1} ${dbg}\n`)
       } catch {}
     } catch {}
@@ -6254,8 +6237,6 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
   setTimeout(() => { try { fsSession.playClawd('look') } catch {} }, 400)
   // 空闲随机播（45~90 秒一次，有任务在跑时自动跳过）
   fsSession.startClawdIdle()
-  // 退出时务必恢复主屏，否则终端停在 alternate screen 里一片空白
-  process.on('exit', () => { try { fsSession.stop() } catch {} })
   // 【2026-10-20 修】退出时释放 wake-lock。
   //
   // 原来 `releaseMainWakeLock()`（定义在 260 行）**零调用** —— 只有 acquire，
@@ -6270,19 +6251,6 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
 
   // 自动备份：重启时静默执行（如果已启用）
 
-
-  // rl.printAbove 在普通模式负责清旧输入并重画；全屏模式上面已被接到 body。
-  // 之后 key 切换、异步警告、未捕获错误统一走这里。
-  safePrintAbove = (text) => {
-    // 流式输出进行中（thinking / 正文正在直写 stdout）时，printAbove 末尾的
-    // rl.render() 会重画 ❯，和流式光标抢同一个位置 → thinking 文字乱飘乱叠。
-    // 这种时候走侧路通道：先吐净正文 buffer 再同步写，不碰 prompt。
-    if (processing && (streamingActive || pendingText)) {
-      try { writeSideChannel(text); return } catch {}
-    }
-    try { if (rl.printAbove) rl.printAbove(text); else process.stderr.write(text) }
-    catch { try { process.stderr.write(text) } catch {} }
-  }
 
   // 统一的 prompt 显示：换一行到新行，清旧内容，重画 prompt
   // 不再重复 write promptStr 字符串，避免"反复出现橙色角"
@@ -6347,7 +6315,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       }
       rl.setPrompt('> ')
       rl.reset()
-      process.stdout.write('> ')
+      rl.render()
     })
   }
 
@@ -6408,8 +6376,8 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
     // 而不是让 listen 静默失败（用户只看到「QQ 消息没反应」）。
     qqBridge.startChecked().then((r) => {
       if (r.ok) return
-      process.stderr.write(`[QQ桥] 未启动：${r.reason}\n`)
-    }).catch((e) => process.stderr.write(`[QQ桥] 启动失败: ${e.message}\n`))
+      moduleLogger.warn(`[QQ桥] 未启动：${r.reason}`)
+    }).catch((e) => moduleLogger.warn(`[QQ桥] 启动失败: ${e.message}`))
   }
 
   // 【已删除 2026-10-03】「重启后自动接续未完成任务」机制：
@@ -6422,9 +6390,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
   api.testConnection(60000).then(test => {
     apiHealthy = test.ok
     if (!test.ok) {
-      // 用 printAbove 在用户输入行上方打印警告，不干扰 prompt
-      if (rl.printAbove) rl.printAbove(`${C.red}警告: API 连接失败${C.reset}\n  ${test.error}\n${C.dim}可正常启动，但 AI 功能暂不可用。${C.reset}`)
-      else process.stderr.write(`${C.red}警告: API 连接失败${C.reset}\n  ${test.error}\n${C.dim}可正常启动，但 AI 功能暂不可用。${C.reset}\n`)
+      moduleLogger.error(`警告: API 连接失败\n  ${test.error}\n可正常启动，但 AI 功能暂不可用。`)
     }
   })
 
@@ -6463,7 +6429,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
     }).then(r => {
       const greeting = r.choices?.[0]?.message?.content?.trim()
       if (greeting) {
-        rl.printAbove(`${C.claude}${greeting}${C.reset}`)
+        safePrintAbove(`${C.claude}${greeting}${C.reset}`)
       }
     }).catch(() => {})
   } catch {}
@@ -6522,7 +6488,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
     // 【补登记 2026-09-05】用户报「agent 跑时打 /load 竟然排队」。
     // 这批全是纯查看或只写自己那份数据，不碰 agent.messages / api 实例，
     // 之前只是漏登记 —— 判定标准是「会不会破坏正在跑的那一轮」，它们都不会。
-    'load',       // sessionStore.list() 读目录打印，一个字节都不写
+    'loads',      // sessionStore.list() 只打印会话，不切换状态
     'save',       // 写会话文件快照，不动内存历史
     'rename',     // 只改 sessionTitle 字符串
     'export',     // 导出到文件，读历史但不改
@@ -6650,6 +6616,19 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
 
 
 
+  let notificationTimer = null
+  function scheduleTaskNotification(id) {
+    if (id !== sessionId || processing || notificationTimer || !agent.hasTaskNotifications()) return
+    notificationTimer = setTimeout(() => {
+      notificationTimer = null
+      if (id !== sessionId || !agent.hasTaskNotifications()) return
+      if (processing || queueSuspended || pendingInputs.length || rl.line || pendingMultiline || agent.waitingForWakeup) return
+      void processInput('（系统通知：收到后台任务更新。）', { systemInput: true, silent: true })
+        .catch(error => moduleLogger.error(`[Monitor] ${error.message}`))
+    }, 100)
+    notificationTimer.unref?.()
+  }
+
   /**
    * @param {string} raw 用户输入
    * @param {{silent?: boolean}} [opts] silent=true 时不回显输入内容
@@ -6682,6 +6661,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
         return processInput(next)
       }
       showPrompt()
+      scheduleTaskNotification(sessionId)
       return
     }
 
@@ -7161,13 +7141,14 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       showPrompt()
       if (fsSession) fsSession.flushRender()
       rl.addHistory(input)
+      scheduleTaskNotification(sessionId)
       return
     }
 
     // goalDrive 的输入是程序生成的契约指令（很长一段），不是用户敲的，不进历史
     // 记录用 userInputDisplay（原文）：/image 已被改写成 @路径，
     // 存原文才能让 ↑ 键翻出「/image 3」而不是「@/sdcard/.../x.png」。
-    if (!opts.goalDrive) {
+    if (!opts.goalDrive && !opts.systemInput) {
       inputHistory.add('message', userInputDisplay)
       rl.addHistory(userInputDisplay)
     }
@@ -7370,16 +7351,16 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
             } catch {}
             return ''
           })
-        : agent.run(multimodalContent || finalInput, { signal: abortController?.signal })
+        : agent.run(multimodalContent || finalInput, { signal: abortController?.signal, hidden: opts.systemInput === true })
       lastRunPromise = runPromise
       // 自动记忆提取（对标官方 extractMemories）：每轮跑完后异步触发一次。
       // 不 await——提取是后台小动作，失败了也不影响当前回复。
       // 内部已有 cursor/互斥/并发守卫，重复进是安全的。
       try {
-        maybeExtractMemory(agent, api, {
+        if (!omitClaudeMd) maybeExtractMemory(agent, api, {
           cwd: process.cwd(),
           omitClaudeMd,
-          logger: { log: (t) => process.stderr.write(`\n${C.dim}${t}${C.reset}\n`) },
+          logger: { log: (t) => safePrintAbove(`\n${C.dim}${t}${C.reset}\n`) },
         })
       } catch {}
       try {
@@ -7453,7 +7434,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       // 旧 run（已被新 run 顶替）：不碰 UI 状态，但错误必须可见——不能静默消失
       if (myEpoch !== runEpoch) {
         crashLog('run-stale', e)
-        try { process.stderr.write(`\n${C.red}[后台运行出错] ${String(e?.message || e).slice(0, 200)}${C.reset}\n`) } catch {}
+        try { safePrintAbove(`\n${C.red}[后台运行出错] ${String(e?.message || e).slice(0, 200)}${C.reset}\n`) } catch {}
         return
       }
       updateFsSpinner({ active: false })
@@ -7619,6 +7600,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       emit(`${C.yellow}[队列已挂起，${pendingInputs.length} 条待处理]${C.reset}\n${C.dim}${list}\n`
         + `  Ctrl+P/N 翻看并编辑 · Ctrl+G 删除 · Ctrl+S 立即发送 · Enter 空行放行下一条${C.reset}\n`)
     }
+    scheduleTaskNotification(sessionId)
     // 静默接续（用户不在场）的成果落盘：终端正文会被滚走，
     // 用户回来时看不到期间做了什么。写一份报告，随时能用 /away 查。
     if (opts.silent) {
@@ -7648,13 +7630,13 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
   process.on('uncaughtException', (err) => {
     recordError('uncaughtException', err)
     const msg = `\n${C.red}⚠ 未捕获异常: ${err?.message || err}${C.reset}\n${C.dim}${(err?.stack || '').split('\n').slice(1, 4).join('\n')}\n（已记录，下次对话我会看到）${C.reset}\n`
-    try { if (rl.printAbove) rl.printAbove(msg); else process.stderr.write(msg) } catch { process.stderr.write(msg) }
+    try { safePrintAbove(msg) } catch {}
   })
   // unhandledRejection：不致命，记录但继续跑（很多是可恢复的异步噪音）
   process.on('unhandledRejection', (reason) => {
     recordError('unhandledRejection', reason)
     const msg = `\n${C.yellow}⚠ 未处理的 Promise 拒绝: ${reason?.message || reason}${C.reset}\n${C.dim}（已记录，下次对话我会看到；程序继续运行）${C.reset}\n`
-    try { if (rl.printAbove) rl.printAbove(msg); else process.stderr.write(msg) } catch { process.stderr.write(msg) }
+    try { safePrintAbove(msg) } catch {}
   })
 
   // 启动定时任务调度（依赖 pendingInputs/processInput，必须在它们定义后）
@@ -7677,8 +7659,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
         const msg = `\n${C.yellow}⬆ 发现新版本 ${info.latest}（当前 ${info.current}）${C.reset}\n`
           + `${C.dim}  更新: /update    仅查看: /update check${C.reset}\n`
           + `${C.dim}  ${info.url}${C.reset}\n`
-        try { if (rl.printAbove) rl.printAbove(msg); else process.stderr.write(msg) }
-        catch { try { process.stderr.write(msg) } catch {} }
+        try { safePrintAbove(msg) } catch {}
       } catch {}
     })()
   }, 1200)
@@ -7723,7 +7704,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       }
       // 不打「Ctrl+X 重启...」：成功路径下一瞬就 execve 了，这行只会闪一下。
       if (fsSession) { try { fsSession.flushRender() } catch {} }
-      doRestart('Ctrl+X').catch(e => process.stderr.write(`${C.red}重启失败: ${e.message}${C.reset}\n`))
+      doRestart('Ctrl+X').catch(e => safePrintAbove(`${C.red}重启失败: ${e.message}${C.reset}\n`))
       return
     }
 
@@ -7845,6 +7826,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
           if (fsSession) fsSession.refreshInput()
           else process.stdout.write('\r\x1b[2K')
           showPrompt()
+          scheduleTaskNotification(sessionId)
         } else {
           // 空行按 Ctrl+C → 退出程序（原来是重启，误触代价太大）。
           // 需要重启改用 Ctrl+X。
@@ -7861,8 +7843,8 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       return
     }
 
-    // 如果正在处理，但 askUser 在等回答 → 允许输入通过
-    if (processing && askResolve) {
+    // 向导或选择器接管 stdin 时，所有按键都由它们处理。
+    if (rl._selectCancel || rl._wizardCancel || askResolve) {
       rl.handleData(data)
       return
     }
@@ -7955,6 +7937,11 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
         const [item] = pendingInputs.splice(target.i, 1)
         if (item === undefined) return false
         const text = String(item)
+        if (/^\/load(?:\s|$)/i.test(text.trim())) {
+          pendingInputs.splice(target.i, 0, item)
+          safePrintAbove(`${C.dim}/load 会在当前任务结束后打开选择器。${C.reset}\n`)
+          return true
+        }
 
         // slash 命令：**一律立即执行**（2026-10-05 按用户要求去掉白名单判断）。
         //
@@ -8044,6 +8031,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
 
     // 去掉 Ctrl+C，交给 readline 处理其余
     rl.handleData(data)
+    if (!rl.line) scheduleTaskNotification(sessionId)
   })
 }
 

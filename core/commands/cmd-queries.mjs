@@ -12,6 +12,7 @@
 // 【迁移纪律】必须逐字照抄原实现，不能凭印象重写。
 // 第一版我把 recentErrors 当成函数、contextFiles.reset 写成 clear、
 // formatContextFiles 漏了参数 —— 全是"看着差不多"造成的行为漂移。
+import { sessionContextMetadata, restoreSessionContext } from '../session/persistence.mjs'
 
 /**
  * @param {object} ctx
@@ -221,7 +222,7 @@ export function makeQueryCommands(ctx) {
  *   todos            () => 待办数组
  */
 export function makeSessionCommands(ctx) {
-  return {
+  const commands = {
     /** /save — 保存当前会话 */
     save() {
       ctx.saveSession()
@@ -262,22 +263,48 @@ export function makeSessionCommands(ctx) {
       return `删除失败: ${targetId}`
     },
 
-    /** /load — 列出已保存会话，当前那条标 ← */
-    load() {
+    /** /load — 用方向键选择已保存会话并切换。 */
+    async load() {
+      const current = ctx.sessionId()
+      const items = ctx.sessionStore.list()
+        .map(id => ({ id, data: ctx.sessionStore.load(id, { quarantine: false }) }))
+        .filter(({ data }) => data)
+        .sort((a, b) => (Date.parse(b.data.savedAt || b.data.updatedAt) || 0) - (Date.parse(a.data.savedAt || a.data.updatedAt) || 0))
+        .map(({ id, data }) => {
+          const date = data.savedAt || data.updatedAt
+          const savedAt = date ? new Date(date).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '??'
+          const count = data.messages.length
+          const marker = id === current ? '（当前）' : ''
+          const noMem = data.omitClaudeMd === true ? ' · nomemory' : ''
+          const context = Number(data.context ?? data.lastPromptTokens) || 0
+          const estimate = context > 0 && data.contextApprox ? '~' : ''
+          return { value: id, label: data.title || '(未命名)', hint: `${savedAt} · ${count} 条${noMem}${marker}`, desc: `${id} · 上下文 ${estimate}${context} tokens` }
+        })
+      if (!items.length) return '(无保存的会话)'
+      const picked = await ctx.runSelect({
+        title: '选择要切换的会话', items,
+        ...(ctx.platform === 'web' ? { action: 'session-resume' } : {}),
+        initial: Math.max(0, items.findIndex(item => item.value === current)),
+      })
+      if (picked == null) return '已取消'
+      if (picked === current) return '已在当前会话'
+      return commands.resume([picked])
+    },
+
+    /** /loads — 纯文本列出已保存会话。 */
+    loads() {
       const ids = ctx.sessionStore.list()
       if (ids.length === 0) return '(无)'
       const sid = ctx.sessionId()
       const lines = []
       for (const id of ids) {
-        const data = ctx.sessionStore.load(id)
+        const data = ctx.sessionStore.load(id, { quarantine: false })
         const title = data?.title || '(未命名)'
         const savedAt = data?.savedAt
           ? new Date(data.savedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
           : '??'
         const msgCount = data?.messages?.length || 0
         const marker = id === sid ? ' ← 当前' : ''
-        // nomemory 会话要标出来：否则 /load 列表里看不出哪个开着这个模式，
-        // 挑会话恢复时是盲选。
         const noMem = data?.omitClaudeMd === true ? '  [nomemory]' : ''
         lines.push(`  ${id}  ${savedAt}  ${msgCount}条  ${title}${noMem}${marker}`)
       }
@@ -354,6 +381,7 @@ export function makeSessionCommands(ctx) {
           todos: ctx.todos(),
           omitClaudeMd: ctx.omitClaudeMd?.() === true,
           tokenUsage: ctx.agent.getTokenUsage?.(),
+          ...sessionContextMetadata(ctx.agent),
         }, null, 2), 'utf-8')
         // 只保留最近 50 份
         const files = ctx.readdirSync(dir).filter(f => f.endsWith('.json')).sort()
@@ -403,10 +431,11 @@ export function makeSessionCommands(ctx) {
       try {
         const d = JSON.parse(ctx.readFileSync(`${dir}/${files[idx]}`, 'utf-8'))
         const messages = Array.isArray(d.messages) ? d.messages : []
-        ctx.agent.setHistory(messages)
         ctx.setTodos(d.todos || [])
         if (d.omitClaudeMd !== undefined) ctx.setOmitClaudeMd?.(d.omitClaudeMd === true)
         ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
+        ctx.agent.setHistory(messages)
+        restoreSessionContext(ctx.agent, d)
         ctx.saveSession()
         return `已恢复 ${messages.length} 条消息（来自 ${d.clearedAt?.slice(0, 16).replace('T', ' ')}）。`
       } catch (e) { return `恢复失败：${e?.message || e}` }
@@ -440,9 +469,10 @@ export function makeSessionCommands(ctx) {
      * 两者不会撞（ID 只含 [0-9a-f]，中文名一定不是合法 ID），所以顺序无所谓正确性。
      * 这里先查 ID——它是权威标识，且查表比遍历 load 全部会话快。
      */
-    resume(args) {
+    resume(args = []) {
       if (args[0]) {
         const query = args.join(' ').trim()
+        if (query === ctx.sessionId()) return '已在当前会话'
         const ids = ctx.sessionStore.list()
         let targetId = null
         let matchKind = ''
@@ -466,20 +496,22 @@ export function makeSessionCommands(ctx) {
               + prefix.map(x => `  ${x.id}  ${x.title}`).join('\n')
           }
         }
-        if (!targetId) return `未找到会话: ${query}\n（/load 看全部；可用 ID 或 /rename 起过的名字）`
-        const data = ctx.sessionStore.load(targetId)
-        if (!data || !data.messages || data.messages.length === 0) return `未找到会话: ${targetId}`
+        if (!targetId) return `未找到会话: ${query}\n（/loads 看全部；可用 ID 或 /rename 起过的名字）`
+        if (targetId === ctx.sessionId()) return '已在当前会话'
+        const data = ctx.sessionStore.load(targetId, { quarantine: false })
+        if (!data) return `未找到会话: ${targetId}`
 
         // 切走之前先把当前会话存了，否则未保存的内容会丢
         if (ctx.agent.getHistory().length > 0) {
           try { ctx.saveSession() } catch { /* 存不下也允许切 */ }
         }
-        ctx.agent.setHistory(data.messages)
         ctx.setSessionId(targetId)
         ctx.setSessionTitle(data.title || null)
         ctx.setTodos(data.todos || [])
         ctx.setOmitClaudeMd(data.omitClaudeMd === true)
         ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
+        ctx.agent.setHistory(data.messages)
+        restoreSessionContext(ctx.agent, data)
         if (data.tokenUsage) {
           const tu = ctx.agent.getTokenUsage?.()
           if (tu) Object.assign(tu, data.tokenUsage)
@@ -506,15 +538,16 @@ export function makeSessionCommands(ctx) {
       const targetId = ctx.sessionStore.latestExcept
         ? ctx.sessionStore.latestExcept(curId)
         : null
-      if (!targetId) return '没有其他已保存的会话（/load 看全部）'
-      const data = ctx.sessionStore.load(targetId)
+      if (!targetId) return '没有其他已保存的会话（/loads 看全部）'
+      const data = ctx.sessionStore.load(targetId, { quarantine: false })
       if (!data) return `未找到会话: ${targetId}`
-      ctx.agent.setHistory(Array.isArray(data.messages) ? data.messages : [])
       ctx.setSessionId(targetId)
       ctx.setSessionTitle(data.title || null)
       ctx.setTodos(data.todos || [])
       ctx.setOmitClaudeMd(data.omitClaudeMd === true)
       ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
+      ctx.agent.setHistory(data.messages)
+      restoreSessionContext(ctx.agent, data)
       if (data.tokenUsage) {
         const tu = ctx.agent.getTokenUsage?.()
         if (tu) Object.assign(tu, data.tokenUsage)
@@ -526,4 +559,5 @@ export function makeSessionCommands(ctx) {
         + (() => { const h = ctx.replayHistory ? ctx.replayHistory(data.messages) : ''; return h ? '\n' + h : '' })()
     },
   }
+  return commands
 }

@@ -76,13 +76,13 @@ const SelectDialog: React.FC<Props> = ({ request, onClose, onPick }) => {
     setBusy(false);
     const init = Math.max(0, Math.min(request.initial || 0, items.length - 1));
     setCursor(init);
-    // 让初始项滚进视野
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
+      const target = inputRef.current || listRef.current;
+      target?.focus({ preventScroll: true });
       const el = listRef.current?.querySelector<HTMLElement>(`[data-idx="${init}"]`);
       el?.scrollIntoView({ block: 'nearest' });
     });
-    // 聚焦搜索框（移动端会弹键盘；用户主要靠点，不强求）
-    setTimeout(() => inputRef.current?.focus(), 60);
+    return () => cancelAnimationFrame(frame);
   }, [request]);
 
   // 过滤结果变化时把光标夹回范围内，避免越界点空
@@ -120,6 +120,7 @@ const SelectDialog: React.FC<Props> = ({ request, onClose, onPick }) => {
         return next;
       });
     } else if (e.key === 'Enter') {
+      if (e.target instanceof HTMLButtonElement) return;
       e.preventDefault();
       const it = filtered[cursor];
       if (it && !it.disabled) commit(it.value);
@@ -134,7 +135,13 @@ const SelectDialog: React.FC<Props> = ({ request, onClose, onPick }) => {
       className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 p-3"
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
-      <div className="w-full max-w-md max-h-[80vh] flex flex-col rounded-2xl bg-white dark:bg-[#2b2b2b] shadow-2xl overflow-hidden">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={request.title}
+        onKeyDown={onKeyDown}
+        className="w-full max-w-md max-h-[80vh] flex flex-col rounded-2xl bg-white dark:bg-[#2b2b2b] shadow-2xl overflow-hidden"
+      >
         {/* 标题 */}
         <div className="px-4 pt-3.5 pb-2 shrink-0">
           <div className="text-[15px] font-medium text-claude-text truncate">{request.title}</div>
@@ -144,7 +151,6 @@ const SelectDialog: React.FC<Props> = ({ request, onClose, onPick }) => {
                 ref={inputRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={onKeyDown}
                 placeholder={`搜索 ${items.length} 项…`}
                 className="w-full px-3 py-2 text-[14px] rounded-lg border border-claude-border bg-transparent text-claude-text outline-none focus:border-claude-accent"
               />
@@ -153,7 +159,7 @@ const SelectDialog: React.FC<Props> = ({ request, onClose, onPick }) => {
         </div>
 
         {/* 列表 */}
-        <div ref={listRef} className="flex-1 overflow-y-auto px-2 pb-2 min-h-0" onKeyDown={onKeyDown} tabIndex={-1}>
+        <div ref={listRef} className="flex-1 overflow-y-auto px-2 pb-2 min-h-0 outline-none" tabIndex={-1}>
           {filtered.length === 0 && (
             <div className="px-3 py-6 text-center text-[13px] text-claude-textSecondary">没有匹配项</div>
           )}
@@ -177,6 +183,9 @@ const SelectDialog: React.FC<Props> = ({ request, onClose, onPick }) => {
                 </span>
                 <span className="flex-1 min-w-0">
                   <span className="block text-[14px] text-claude-text truncate">{label}</span>
+                  {it.hint && (
+                    <span className="block text-[12px] text-claude-textSecondary truncate">{it.hint}</span>
+                  )}
                   {it.desc && (
                     <span className="block text-[12px] text-claude-textSecondary truncate">{it.desc}</span>
                   )}
@@ -197,7 +206,7 @@ const SelectDialog: React.FC<Props> = ({ request, onClose, onPick }) => {
                   那是**给终端写的**。浏览器里用鼠标/手指点，没有"数字键直选"，
                   也没有 Ctrl+C 取消（有屏幕上的取消按钮）。
                   所以这里**忽略 CLI 的 footer**，按 Web 的实际交互给提示。 */}
-              {items.length > 8 ? '可搜索 · 点选或 ↑↓ 键选择' : '点选一项'}
+              {items.length > 8 ? '可搜索 · 点选或 ↑↓ 键选择' : '点选或 ↑↓ 键选择'}
             </span>
             <button
               onClick={onClose}

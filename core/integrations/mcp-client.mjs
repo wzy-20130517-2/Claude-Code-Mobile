@@ -30,8 +30,9 @@ const PKG_VERSION = (() => {
 const MCP_REQUEST_TIMEOUT_MS = 10_000
 
 export class MCPClient {
-  constructor() {
+  constructor({ logger = console } = {}) {
     this.servers = new Map()
+    this.logger = logger
   }
 
   async loadConfig(path = MCP_PATH) {
@@ -44,11 +45,11 @@ export class MCPClient {
         try {
           await this.addServer(name, srv)
         } catch (e) {
-          console.warn(`[mcp] 加载 "${name}" 失败（跳过）: ${e.message}`)
+          this.logger?.warn?.(`[mcp] 加载 "${name}" 失败（跳过）: ${e.message}`)
         }
       }
     } catch (e) {
-      console.warn(`[mcp] 读配置失败: ${e.message}`)
+      this.logger?.warn?.(`[mcp] 读配置失败: ${e.message}`)
     }
   }
 
@@ -66,13 +67,13 @@ export class MCPClient {
         stdio: ['pipe', 'pipe', 'pipe'],
       })
     } catch (e) {
-      console.warn(`[mcp] 服务器 "${name}" 启动失败（跳过）: ${e.message}`)
+      this.logger?.warn?.(`[mcp] 服务器 "${name}" 启动失败（跳过）: ${e.message}`)
       return null
     }
 
     // 命令不存在时 spawn 不抛异常，而是在 proc 上触发 error 事件
     proc.on('error', (e) => {
-      console.warn(`[mcp] 服务器 "${name}" 进程错误: ${e.message}`)
+      this.logger?.warn?.(`[mcp] 服务器 "${name}" 进程错误: ${e.message}`)
     })
 
     const serverState = {

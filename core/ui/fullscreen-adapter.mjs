@@ -29,6 +29,9 @@ export function isFullscreenEnabled(config = null) {
 export class FullscreenSession {
   constructor(options = {}) {
     this.renderer = new FullscreenRenderer({ out: options.out || process.stdout });
+    this.onRenderError = options.onRenderError;
+    this._lastRenderErrors = new Map();
+    this._notices = [];
     this.readline = options.readline || null;
     this.welcomeLines = options.welcomeLines || [];
     this.statusLine = '';
@@ -103,6 +106,7 @@ export class FullscreenSession {
     // 否则光标停在 render 最后写入的位置 = footer 底部那条边框上。
     this.renderer.onResized = () => { this.refreshInput(); };
     this.renderer.enter();
+    this._appendNotices();
     this.refreshInput();
   }
 
@@ -171,6 +175,28 @@ export class FullscreenSession {
   isAtLineStart() {
     if (!this.active) return null
     return this.renderer.isAtLineStart()
+  }
+
+  writeNotice(text) {
+    const message = String(text);
+    if (!message) return;
+    this._notices.push(message.endsWith('\n') ? message : `${message}\n`);
+    if (this._appendNotices()) this.flushRender();
+  }
+
+  _appendNotices() {
+    if (!this.active || this.renderer._liveActive || !this._notices.length) return false;
+    // updateLiveBlock 会截掉实时块起点以后的所有行，异步通知必须等它结束。
+    if (!this.renderer.isAtLineStart()) this.renderer.appendBody('\n');
+    this.renderer.appendBody(this._notices.splice(0).join(''));
+    return true;
+  }
+
+  _reportRenderError(phase, error) {
+    const message = error?.message || String(error);
+    if (this._lastRenderErrors.get(phase) === message) return;
+    this._lastRenderErrors.set(phase, message);
+    try { this.onRenderError?.(phase, error); } catch {}
   }
 
   /** 实时块：固定高度的可替换视窗（流式写文件/命令输出用） */
@@ -245,6 +271,7 @@ export class FullscreenSession {
     if (!this.active) return;
     this.liveBlockPainted = false;
     this.renderer.endLiveBlock(opts);
+    this._appendNotices();
     this.refreshInput();
     this._scheduleRender();
   }
@@ -258,7 +285,7 @@ export class FullscreenSession {
       try {
         this.refreshInput();   // 内部含 render，不要再单独调
       } catch (err) {
-        console.error('[FullscreenSession] render error:', err.message);
+        this._reportRenderError('render', err);
       }
     }, 16);
     this._renderTimer.unref?.();
@@ -653,7 +680,7 @@ export class FullscreenSession {
     } catch (err) {
       // 轻量路径出错不能让画面卡住 —— 退回完整路径
       try { this.refreshInput(); } catch {}
-      console.error('[FullscreenSession] spinner-only render error:', err.message);
+      this._reportRenderError('spinner', err);
     }
   }
 
@@ -1016,14 +1043,14 @@ export class FullscreenSession {
    *
    * 超预算时的降级顺序：活动三栏→单行 → 待办截断 → 补全截断 → 提示丢掉。
    */
-  _fitPanels({ spinnerLines = [], actLines, todoLines, hintLines, compLines, cols }) {
+  _fitPanels({ spinnerLines = [], actLines, todoLines, hintLines, compLines, cols, inputRowCount }) {
     const MIN_BODY = 3;   // 正文至少留 3 行，否则等于没有正文
     const rows = this.renderer._size().rows;
     // 【2026-09-19】欢迎页从 header 移到了 body 前置块（随正文滚动，见 _syncHeader），
     // 所以 header 恒为 0 行、不再占预算。这里保留读取是为了兼容将来
     // 可能重新引入固定 header 的场景（那时这段逻辑自动生效，不用再改）。
     const headerN = this.renderer.headerLines.length;
-    const inputN = Math.max(1, this._estimateInputRows(cols));
+    const inputN = inputRowCount;
     // footer = 面板 + 上边框(1) + 输入区 + 下边框(1) + 状态行(N)
     //
     // 【状态行支持多行（2026-09-15）】原来固定算 1 行。setStatus 现在可以传
@@ -1076,25 +1103,24 @@ export class FullscreenSession {
     return { spinner, act, todo, hint, comp };
   }
 
-  /** 估算输入区折行后占几行（预算计算要用，不能等 _inputRows 算完） */
-  _estimateInputRows(cols) {
+  _layoutInput(cols) {
     const rl = this.readline;
-    if (!rl) return 1;
-    const prompt = rl.prompt ?? '❯ ';
-    const content = String(rl.getDisplayLine ? rl.getDisplayLine() : (rl.line ?? ''));
-    let n = 0;
-    const segs = content.split('\n');
-    for (let i = 0; i < segs.length; i++) {
-      const text = i === 0 ? prompt + segs[i] : segs[i];
-      n += Math.max(1, wrapToWidth(text, cols).length);
-    }
-    // 【2026-09-20】必须和 refreshInput 的裁剪上限保持一致 ——
-    // 那边超出 maxInputRows 就折叠成固定行数，这边若按全量估，
-    // _fitPanels 会以为输入区要占几十行，把正文预算压到 0（正是"被拉长"的观感）。
-    const rows = this.renderer._size().rows;
-    const maxInputRows = Math.max(6, Math.min(15, Math.floor(rows / 3)));
-    if (n > maxInputRows) n = maxInputRows;
-    return Math.max(1, n);
+    const prompt = rl?.prompt ?? '❯ ';
+    const text = String(rl?.getDisplayLine ? rl.getDisplayLine() : (rl?.line ?? ''));
+    const cursor = rl?.collapsedPaste ? text.length : (rl?.cursor ?? text.length);
+    const { cursorRow, cursorCol } = W.layout(prompt, text.slice(0, cursor), { cols, reserveWrapRow: true });
+    const rows = (prompt + text).split('\n').flatMap(line => wrapToWidth(line, cols));
+    if (cursorRow >= rows.length) rows.push('');
+    const cap = Math.max(3, Math.min(15, Math.floor(this.renderer._size().rows / 3)));
+    if (rows.length <= cap) return { rows, cursorRow, cursorCol };
+
+    const visible = cap - 1;
+    const start = Math.min(rows.length - visible, Math.max(0, cursorRow - visible + 1));
+    const end = start + visible;
+    const hint = W.truncAnsi(`\x1b[2m  ⋯ 前 ${start} 行 · 后 ${rows.length - end} 行已折叠\x1b[0m`, cols);
+    const viewport = rows.slice(start, end);
+    if (start > 0) viewport.unshift(hint); else viewport.push(hint);
+    return { rows: viewport, cursorRow: cursorRow - start + (start > 0 ? 1 : 0), cursorCol };
   }
 
   /**
@@ -1196,7 +1222,8 @@ export class FullscreenSession {
       // 所以按优先级裁剪，保证正文至少留 MIN_BODY 行。
       const spinnerLines = this._spinnerLine(cols);
       _m('spinnerLine')
-      const panels = this._fitPanels({ spinnerLines, actLines, todoLines, hintLines, compLines, cols });
+      const input = this._layoutInput(cols);
+      const panels = this._fitPanels({ spinnerLines, actLines, todoLines, hintLines, compLines, cols, inputRowCount: input.rows.length });
       _m('fitPanels')
       // 存下裁剪后的面板总行数：placeCursor 要用它算输入区起始行，
       // 不能再各自重算（裁剪后行数会变，重算必然错位）。
@@ -1207,77 +1234,10 @@ export class FullscreenSession {
       this._footerSpinnerCount = panels.spinner.length;
       const lines = [...panels.spinner, ...panels.act, ...panels.todo, ...panels.hint, ...panels.comp, rule];
 
-      // 输入区必须按屏宽折行后再交给 footer。
-      // 之前直接 push 整行：内容超过屏宽时 VScreen.writeText 会截断（看不见后半段），
-      // 光标列也会算出 >cols 的值，被终端钳到边界 → 光标跑到下面那条 ─ 上；
-      // footer 行数还按 1 行算，布局整体错位，退格后残留旧字符。
-      this._inputRows = [];      // 记录折行后的输入物理行，光标定位要用
-      this._inputHiddenRows = 0; // 输入区被折叠掉的行数（见下方裁剪逻辑 + _placeInputCursor）
-      if (rl) {
-        const prompt = rl.prompt ?? '❯ ';
-        const content = rl.getDisplayLine ? rl.getDisplayLine() : (rl.line ?? '');
-        // 先按 \n 硬分段（续行），每段再按屏宽软折行
-        const segs = String(content).split('\n');
-        for (let i = 0; i < segs.length; i++) {
-          const text = i === 0 ? prompt + segs[i] : segs[i];
-          const wrapped = wrapToWidth(text, cols);
-          for (const w of wrapped) this._inputRows.push(w);
-        }
-        // 光标恰好在满行边界时会落到「下一行行首」（见 _placeInputCursor），
-        // 这里必须相应多留一个空行，否则光标会落到下边框那一行上。
-        //
-        // 【2026-08-30 修 Agent 运行中光标右移】原来这里用 `curW % cols === 0`
-        // 判断满行，而 _placeInputCursor 已改用 _simulateLayout 逐字符模拟。
-        // 两处用不同模型 → 宽字符（中英混排）跳格时结论不一致：一边认为该留空行、
-        // 另一边算出的列不匹配。Agent 运行中每次输出都触发 refreshInput，
-        // 偏差每次累积一点，光标就持续右移。现在统一走 _simulateLayout。
-        // 同 _placeInputCursor：折叠粘贴时 rl.cursor 属于原始 line 坐标系，
-        // 不能拿来切 getDisplayLine() 的短标签。
-        const cursorPos = rl.collapsedPaste ? String(content).length : (rl.cursor ?? String(content).length);
-        const beforeCur = String(content).slice(0, cursorPos);
-        const lastSeg = beforeCur.split('\n').pop() ?? '';
-        const isFirstSeg = !beforeCur.includes('\n');
-        // 【留行判断必须和 _placeInputCursor 用同一个模型、同一组参数】
-        // 历史教训：这里曾用 `curW % cols === 0`，而定位那边用逐字符模拟，
-        // 两处结论在宽字符跳格时不一致 → 每次 refreshInput 累积偏差 → 光标持续右移。
-        // 现在都走 W.layout(reserveWrapRow:true)。
-        // 注意：reserveWrapRow:true 时满行已被换算成「下一行行首」，
-        // 所以**不能**再用 `cursorCol >= cols` 判断（永不成立）；
-        // 正确判据是「光标行超出了 wrapToWidth 铺出来的行数」——超了就补一行承载它。
-        const lay = W.layout(isFirstSeg ? prompt : '', lastSeg, { cols, reserveWrapRow: true });
-        const bodyRows = this._inputRows.length;
-        if (lay.cursorRow >= bodyRows) this._inputRows.push('');
-
-        // 【2026-09-20 修：输入区被夸张拉长】
-        // 用户反馈「文本多了时聊天框被夸张地拉长」。原因：_inputRows 没有任何上限，
-        // 贴一大段/多行输入时输入区会一路长高，把正文挤到看不见 ——
-        // 而 _fitPanels 只给正文保留了 MIN_BODY=3 行，等于整屏几乎被输入框占满。
-        //
-        // 现在限制在屏高的 1/3（至少 6 行、至多 15 行）：
-        // 超出部分**只保留光标附近**（尾部若干行），前面的用一行提示替代，
-        // 这样用户仍能看到自己正在输入的位置，又没有失控的高度。
-        // 注意：这只是"显示"层面的裁剪，rl.line 的内容完全不动，
-        // 提交时仍是完整文本（不会因此丢字）。
-        const rows = this.renderer._size().rows;
-        const maxInputRows = Math.max(6, Math.min(15, Math.floor(rows / 3)));
-        this._inputHiddenRows = 0;   // 供 _placeInputCursor 扣除偏移
-        if (this._inputRows.length > maxInputRows) {
-          const hiddenCount = this._inputRows.length - (maxInputRows - 1);
-          // 【关键】只记「内容被藏了几行」——physRow 是全量内容坐标系里的行号，
-          // 被折叠掉的是前 hiddenCount 行内容。提示行是**额外**插进来的显示占位，
-          // 在全量坐标系里没有对应行，所以**不能**把它算进偏移
-          //（多减 1 会让光标停在倒数第二行，实测复现过）。
-          this._inputHiddenRows = hiddenCount;
-          // 保留最后 maxInputRows-1 行（含光标所在行），前面换成提示行
-          this._inputRows = [
-            `\x1b[2m  ⋯ 前面还有 ${hiddenCount} 行（已折叠，内容不丢）\x1b[0m`,
-            ...this._inputRows.slice(-(maxInputRows - 1)),
-          ];
-        }
-      } else {
-        this._inputRows.push('❯ ');
-      }
-      for (const row of this._inputRows) lines.push(row);
+      this._inputRows = input.rows;
+      this._inputCursor = { row: this._panelRowCount + 1 + input.cursorRow, column: input.cursorCol };
+      this.renderer._pendingFooterRow = this._inputCursor.row;
+      lines.push(...input.rows);
       lines.push(rule);
       if (this.statusLine) {
         // 多行状态：按 \n 拆开逐行 push（空行也保留，便于用空行做视觉分组）
@@ -1297,7 +1257,7 @@ export class FullscreenSession {
       }
     } catch (err) {
       // 捕获渲染错误，避免崩溃
-      console.error('[FullscreenSession] refreshInput error:', err.message);
+      this._reportRenderError('input', err);
     }
   
     // 性能埋点（见函数开头）
@@ -1323,100 +1283,11 @@ export class FullscreenSession {
     } catch {}
 }
 
-  /**
-   * 把终端光标放到输入位置。
-   * 必须考虑【软折行】：一段逻辑内容超过屏宽时会占多个物理行，
-   * 只按 \n 分段会算出超出屏宽的列号 → 光标越界跑到边框上。
-   */
   _placeInputCursor() {
-    const rl = this.readline;
-    if (!rl) return;
-    try {
-      const cols = this.renderer._size().cols;
-    const prompt = rl.prompt ?? '❯ ';
-    const content = String(rl.getDisplayLine ? rl.getDisplayLine() : (rl.line ?? ''));
-    // 【坐标系必须对齐】content 来自 getDisplayLine()：折叠粘贴时它是短标签
-    //（如「[粘贴 N 行]」），而 rl.cursor 是【原始 long line】里的索引——两个坐标系。
-    // 直接用 rl.cursor 切短标签，索引远超标签长度 → 光标右移好几格。
-    // readline.render() 对此有转换（见 readline.mjs:249 visualCursor），全屏适配器漏了。
-    const cursor = rl.collapsedPaste ? content.length : (rl.cursor ?? content.length);
-    const before = content.slice(0, cursor);
-    const width = (s) => (rl.strWidth ? rl.strWidth(s) : String(s).length);
-
-    // 按 \n 硬分段：先定位到光标所在的逻辑段
-    const segsAll = content.split('\n');
-    const segsBefore = before.split('\n');
-    const segIdx = segsBefore.length - 1;              // 光标在第几个逻辑段
-
-    // 【2026-08-30 bug2 修复】光标列不能再用「总宽 % cols」反推：
-    // 宽字符（汉字/英文混排）在行尾放不下时终端会把它整体推到下一行、
-    // 原行尾留空（跳格），取模完全感知不到 → 光标列逐行累积偏移 → 压字。
-    // 已收口到 core/width.mjs（单一权威）：逐 cell 模拟终端排版。
-    // 对光标之前的文本段做模拟（段前各行已累加），拿光标行列。
-    if (true) {
-      let physRow = 0;
-      for (let i = 0; i < segIdx; i++) {
-        const text = i === 0 ? prompt + segsAll[i] : segsAll[i];
-        physRow += wrapToWidth(text, cols).length;
-      }
-      // 当前段：prompt 只在该段是第一段时才带。
-      // 【关键】prompt 必须走第 1 个参数，不能拼进内容 —— 否则光标索引会多出
-      // prompt 的长度，每次渲染都右移好几格（曾经的真实回归）。
-      const segContent = segsBefore[segIdx];
-      const layout = W.layout(segIdx === 0 ? prompt : '', segContent, {
-        cols,
-        reserveWrapRow: true,   // 全屏虚拟输入区：满行要真实占一行承载光标
-      });
-      physRow += layout.cursorRow;
-
-      // footer 结构 [看板行..., todo 行..., 提示行?, 补全面板..., 上边框, 输入行..., 下边框, 状态行?]
-      // 输入区起始行 = 面板总行数 + 1（跳过上边框）
-      //
-      // 必须用 refreshInput 里【裁剪后】的行数。之前这里重新调 _activityLines()
-      // 等方法算原始行数，一旦预算裁剪生效（三栏压成单行、待办被截断），
-      // 算出的偏移比实际多 3~5 行，光标就跑到输入框下面去了。
-      const n = this._panelRowCount ?? 0;
-      // 【2026-09-20】输入区被裁剪时（内容超出 maxInputRows，见 refreshInput）：
-      //   physRow         = 全量内容坐标系里的光标行号
-      //   _inputHiddenRows = 前面被藏掉的内容行数（不含提示行）
-      // 显示行序是：[提示行] + 保留的尾部内容行，所以光标在屏幕上的位置是
-      //   physRow - hiddenCount + 1   （+1 = 提示行占的那一行）
-      // 漏了 +1 光标会停在倒数第二行；不给 hiddenCount 扣则指到输入框上方很远。
-      const hidden = this._inputHiddenRows || 0;
-      const clipBias = hidden > 0 ? 1 : 0;
-      const targetRow = n + 1 + Math.max(0, physRow - hidden + clipBias);
-
-      // 满行归属已由 width.layout(reserveWrapRow:true) 处理：满行时它直接返回
-      // 下一行行首（row+1, col0），不会再吐出 >= cols 的列值。
-      // 所以这里**不能**再 min(cols-1) 夹一次 —— 那会把正确的 col 0 之外的值
-      // 压回末列，正是「光标压在宽字符右半格」的老毛病。
-      const colInRow = Math.max(0, layout.cursorCol);
-      // 告诉 renderer「光标在 footer 的第几行」—— 它绘制 footer 时要用这个
-      // 决定视口（footer 比屏幕高时是保住末尾还是跟随光标）。
-      // 必须在 placeCursor 之前设，因为 render 可能在这之前已经跑过一帧。
-      this.renderer._pendingFooterRow = targetRow;
-      this.renderer.placeCursor(colInRow, targetRow);
-      return;
-    }
-
-    // 回退路径：无 _simulateLayout 的旧实现（理论上不可达，保底防崩）
-    const inSeg = segsBefore[segIdx];                  // 该段内光标之前的内容
-    let physRow2 = 0;
-    for (let i = 0; i < segIdx; i++) {
-      const text = i === 0 ? prompt + segsAll[i] : segsAll[i];
-      physRow2 += wrapToWidth(text, cols).length;
-    }
-    const cursorText = segIdx === 0 ? prompt + inSeg : inSeg;
-    const w = width(cursorText);
-    // 满行时落到下一行行首，避免压在宽字符右半格（与 readline.render 同思路）
-    const rowInSeg = w > 0 && w % cols === 0 ? Math.floor(w / cols) : Math.floor(w / cols);
-    const colInRow2 = w % cols === 0 && w > 0 ? 0 : w % cols;
-    physRow2 += rowInSeg;
-    const n2 = this._panelRowCount ?? 0;
-    this.renderer.placeCursor(Math.max(0, Math.min(cols - 1, colInRow2)), n2 + 1 + physRow2);
-    } catch (err) {
-      console.error('[FullscreenSession] cursor placement error:', err.message);
-    }
+    if (!this.readline || !this._inputCursor) return;
+    const { column, row } = this._inputCursor;
+    try { this.renderer.placeCursor(column, row); }
+    catch (error) { this._reportRenderError('cursor', error); }
   }
 
   // ── 滚动（查看历史）────────────────────────────────
@@ -1447,7 +1318,7 @@ export class FullscreenSession {
         this.renderer.render();
         if (this.readline) this._placeInputCursor();
       } catch (err) {
-        console.error('[FullscreenSession] scroll render error:', err.message);
+        this._reportRenderError('scroll', err);
       }
     }, 16);
     this._scrollTimer.unref?.();

@@ -111,7 +111,8 @@ GitHub
 /clear-restore [n] 查看 / 恢复被 /clear 清掉的对话（保留最近 50 份）
 /new              保存当前并开始新对话
 /resume [id|名称]  切到上一个或指定会话（无参=上一个；切过去后回放最近 60 条历史）
-/load             列出所有会话
+/load             用 ↑↓ 选择会话，Enter 切换
+/loads            以文本列出所有会话
 /save             手动保存
 /rename <名称>     给当前对话命名
                   注：官方 /rename 有别名 /name，但 CCM 的 /name 已被
@@ -121,7 +122,7 @@ GitHub
 /branch [名称]     从当前对话创建分支
 /export [文件]     导出对话（.md/.html/.json）
                   /export --clipboard [格式] 复制到剪贴板（不落盘）
-/new nomemory    开新会话且不加载 CLAUDE.md（只影响该会话）
+/new nomemory    开新会话，跳过 CLAUDE.md 并禁用 Memory 工具
 /undo             撤销文件修改（支持跨文件）
                   注：CCM 的 /undo 是「立即撤销最近一次改动」，一步到位；
                   官方 /undo 是 /rewind 的别名（两步：列检查点 → 选一个）。
@@ -313,7 +314,7 @@ export const HELP_TOPIC_ALIASES = {
   key: 'model', url: 'model', name: 'model', config: 'model', provider: 'model',
   agents: 'tools', team: 'tools', tasks: 'tools', tasklist: 'tools', mcp: 'ext', skills: 'ext',
   compact: 'context', memory: 'context', mem: 'context',
-  save: 'session', load: 'session', resume: 'session', rewind: 'session',
+  save: 'session', load: 'session', loads: 'session', resume: 'session', rewind: 'session',
   font: 'ui', board: 'ui', statusline: 'ui', keys: 'ui', editor: 'ui', markdown: 'ui',
   update: 'ext', replay: 'session',
 }

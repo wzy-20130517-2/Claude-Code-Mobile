@@ -295,6 +295,7 @@ export async function runGoalLoop({
     // 模型这轮已经宣布终态 → 收工
     if (s.isTerminal) return { snapshot: s, turns, reason: s.status }
     if (s.status === 'paused') return { snapshot: s, turns, reason: 'paused' }
+    if (agent.waitingForWakeup) return { snapshot: s, turns, reason: 'scheduled' }
 
     // 上一轮是收尾轮，交接已写完 → 落终态
     if (closing) {

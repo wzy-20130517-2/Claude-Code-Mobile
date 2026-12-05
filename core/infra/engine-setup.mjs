@@ -36,7 +36,7 @@ import { createGoalTools } from '../tools/tools-goal.mjs'
 import { TASK_TOOLS } from '../tools/tools-tasks.mjs'
 import { TEAM_TOOLS } from '../tools/tools-teams.mjs'
 import { GITHUB_TOOLS } from '../tools/tools-github.mjs'
-import { CronCreateTool, CronListTool, CronDeleteTool } from '../tools/tools-cron.mjs'
+import { CronCreateTool, CronListTool, CronDeleteTool, ScheduleWakeupTool } from '../tools/tools-cron.mjs'
 import { PHONE_TOOLS } from '../tools/tools-phone.mjs'
 // 图库检索 + 多源资料搜索（2026-09-19 补）：
 // 这四个原来只在 index.mjs（CLI）注册，engine-setup 连 import 都没有 ——
@@ -144,7 +144,7 @@ export function createEngineToolkit(opts = {}) {
   if (opts.includeUserHistory !== false) {
     registry.register(new UserInputHistoryTool(inputHistory))
   }
-  registry.register(new MemoryTool(opts.memoryPath || null, opts.memoryLabel || 'CLAUDE.md'))
+  registry.register(new MemoryTool(opts.memoryPath || null, opts.memoryLabel || 'CLAUDE.md', () => !omitClaudeMd))
   registry.register(new TavilySearchTool())
   registry.register(new HashlineReadTool())
   registry.register(new HashlineEditTool(multiUndo))
@@ -153,7 +153,6 @@ export function createEngineToolkit(opts = {}) {
   registry.register(new TestTool())
   registry.register(new DiagnosticsTool())
   registry.register(new LspTool())
-  // Monitor：后台命令输出推式通知（官方同名工具对齐）
   registry.register(new MonitorTool())
   registry.register(new RepoMapTool())
   registry.register(new SymbolsTool())
@@ -190,9 +189,10 @@ export function createEngineToolkit(opts = {}) {
   registry.register(new FindImageTool())
   registry.register(new SearchInfoTool())
   registry.register(new LookupTool())
-  registry.register(new CronCreateTool())
+  registry.register(new CronCreateTool({ bindSession: opts.includeScheduleWakeup === true }))
   registry.register(new CronListTool())
   registry.register(new CronDeleteTool())
+  if (opts.includeScheduleWakeup) registry.register(new ScheduleWakeupTool())
   // 手机控制工具（Termux:API）：看屏/点屏/输入/滑动/按键/播报等 10 个。
   //
   // 【2026-09-19】原注释写「Web 默认也开，除非显式关掉」，但实现是 `=== true` 才注册
@@ -200,7 +200,7 @@ export function createEngineToolkit(opts = {}) {
   // 根本没传这个参数，导致**整个 Web 端这 10 个工具全缺**。
   // CLI 不受影响：它在 index.mjs:911 自己无条件注册。
   // 现在 Web 已显式传 true；语义保持「显式开启」，避免无意间给 AI 本机控制权。
-  if (opts.includePhoneTools === true) for (const T of PHONE_TOOLS) registry.register(new T())
+  if (opts.includePhoneTools === true) for (const T of PHONE_TOOLS) registry.register(new T({ logger: opts.logger || console }))
   for (const t of (opts.extraTools || [])) registry.register(t)
   registry.register(new EnterPlanModeTool(() => planMode.enable()))
   registry.register(new ExitPlanModeTool(() => planMode.disable()))
@@ -260,6 +260,7 @@ export function createEngineToolkit(opts = {}) {
       // 规则对子 Agent 不生效（权限漏洞），也拿不到 SubagentStart/Stop 事件。
       // opts 里没给就保持 null —— Web 等其它入口的行为不变。
       hookManager: opts.hookManager || null,
+      logger: opts.logger || console,
     })
     registry.register(subAgentTool)
 

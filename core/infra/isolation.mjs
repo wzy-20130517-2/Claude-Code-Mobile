@@ -145,7 +145,7 @@ export function checkIsolation({ toolName, input = {}, cwd, scope }) {
     return { ok: true }
   }
 
-  if (toolName === 'Bash') {
+  if (toolName === 'Bash' || (toolName === 'Monitor' && input.command)) {
     return checkBashIsolation(String(input.command || ''), cwd || root, scope, label)
   }
 

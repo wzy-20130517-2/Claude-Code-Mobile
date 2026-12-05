@@ -658,7 +658,7 @@ function lookupRef(ref) {
 }
 
 export class PhoneSnapshotTool extends Tool {
-  constructor() {
+  constructor({ logger = console } = {}) {
     super({
       name: 'phone_snapshot',
       description: '获取当前屏幕的元素树文本快照。输出是【平铺格式】：'
@@ -677,6 +677,7 @@ export class PhoneSnapshotTool extends Tool {
         },
       },
     })
+    this.logger = logger
   }
 
   async execute(input = {}) {
@@ -708,7 +709,7 @@ export class PhoneSnapshotTool extends Tool {
         return r.text
       }
       // 副屏那条路出问题就落回 dumpsys —— 但把原因带出来，别静默降级
-      if (r.error) console.error(`[phone] 副屏 snapshot 失败，回退 dumpsys：${String(r.error).slice(0, 120)}`)
+      if (r.error) this.logger?.error?.(`[phone] 副屏 snapshot 失败，回退 dumpsys：${String(r.error).slice(0, 120)}`)
     }
 
     // 必须先拿前台包名：dumpsys activity top 会输出所有存活 activity

@@ -65,6 +65,9 @@ function loadThresholds() {
   }
 }
 
+let _printWarning = console.error
+export function setCompactWarningPrinter(fn) { _printWarning = typeof fn === 'function' ? fn : console.error }
+
 function saveThresholds() {
   try {
     let config = {}
@@ -76,7 +79,7 @@ function saveThresholds() {
     config.compaction = { ...(config.compaction || {}), ...cachePolicy, enabled: cachePolicy.enabled === true }
     atomicWrite(CONFIG_PATH, JSON.stringify(config, null, 2))
   } catch (e) {
-    console.error(`\x1b[2m[警告: 无法保存压缩阈值: ${e.message}]\x1b[0m`)
+    try { _printWarning(`\x1b[2m[警告: 无法保存压缩阈值: ${e.message}]\x1b[0m`) } catch {}
   }
 }
 

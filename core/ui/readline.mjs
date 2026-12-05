@@ -485,13 +485,13 @@ export class ReadLine {
           // CSI 序列
           let j = i + 2
           let num = ''
-          while (j < chars.length && chars[j] >= '0' && chars[j] <= '9') {
+          while (j < chars.length && /[0-9;]/.test(chars[j])) {
             num += chars[j]
             j++
           }
           if (j < chars.length) {
             const final = chars[j]
-            const n = num || '1'
+            const n = num.split(';', 1)[0] || '1'
             if (final === 'A') events.push({ type: 'arrow', dir: 'up' })
             else if (final === 'B') events.push({ type: 'arrow', dir: 'down' })
             else if (final === 'C') events.push({ type: 'arrow', dir: 'right' })
@@ -512,6 +512,7 @@ export class ReadLine {
           i = chars.length
           continue
         }
+        if (next === 'O' && (chars[i + 2] === 'H' || chars[i + 2] === 'F')) { events.push({ type: chars[i + 2] === 'H' ? 'home' : 'end' }); i += 3; continue }
         // Alt+键 — ESC 后面没有更多字符，缓冲
         if (i + 1 >= chars.length) {
           this.pendingEscape = '\x1b'
@@ -620,22 +621,6 @@ export class ReadLine {
         this.handleArrow(ev.dir)
         break
 
-      case 'newline':
-        if (this.collapsedPaste) this.expandCollapsedPaste({ render: false })
-        this.insert('\n')
-        this.render()
-        break
-
-      case 'home':
-        this.cursor = 0
-        this.render()
-        break
-
-      case 'end':
-        this.cursor = this.line.length
-        this.render()
-        break
-
       case 'ctrl':
         if (ev.key === 'j') {
           if (this.collapsedPaste) this.expandCollapsedPaste({ render: false })
@@ -644,6 +629,17 @@ export class ReadLine {
           break
         }
         this.handleCtrl(ev.key)
+        break
+
+      case 'newline':
+        if (this.collapsedPaste) this.expandCollapsedPaste({ render: false })
+        this.insert('\n')
+        this.render()
+        break
+
+      case 'home':
+      case 'end':
+        this.handleCtrl(ev.type === 'home' ? 'a' : 'e')
         break
 
       case 'ctrl-c':
@@ -718,8 +714,12 @@ export class ReadLine {
       case 's':
         if (this.onQueueSend) this.onQueueSend()
         break
-      case 'a': // 行首
-        this.cursor = 0
+      case 'a':
+      case 'e':
+        this.expandCollapsedPaste({ render: false })
+        this.tabCandidates = null
+        this._tabOrigCursor = null
+        this.cursor = key === 'a' ? 0 : this.line.length
         this.render()
         break
       case 'i': { // Ctrl+I：有折叠粘贴先展开（手机无 Tab 键）；否则 slash/路径补全；再否则全屏界面恢复
@@ -742,10 +742,6 @@ export class ReadLine {
         }
         break
       }
-      case 'e': // 行尾
-        this.cursor = this.line.length
-        this.render()
-        break
       case 'p': // 上一条历史；处理中且有排队消息时改为翻排队队列
         if (this.onHistoryUp && this.onHistoryUp() === true) break
         this.historyUp()

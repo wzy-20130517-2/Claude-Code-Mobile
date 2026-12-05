@@ -354,7 +354,7 @@ export function buildWebCtx(runtime, deps = {}) {
     // ── 上下文 ──
     getMaxContext: deps.getMaxContext || (() => 200000),
     setMaxContext: deps.setMaxContext || (() => {}),
-    getLastPromptTokens: () => runtime.lastPromptTokens || 0,
+    getLastPromptTokens: () => runtime.agent?.getLastPromptTokens() ?? runtime.context ?? 0,
 
     // ── 压缩 ──
     get compactService() { return runtime.compactService },

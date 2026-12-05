@@ -5320,7 +5320,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
                       const pct = Math.min(contextInfo.tokens / contextInfo.limit, 1);
                       const color = pct > 0.8 ? '#dc2626' : pct > 0.5 ? '#d97706' : '#6b7280';
                       const r = 7, c = 2 * Math.PI * r, dash = pct * c;
-                      const label = contextInfo.tokens.toLocaleString() + ' tokens';
+                      const label = `${contextInfo.exact ? '' : '~'}${contextInfo.tokens.toLocaleString()} tokens`;
                       const pctLabel = (pct * 100).toFixed(1) + '% 上下文已使用';
                       return (
                         <div className="flex items-center gap-1 ml-1 select-none" title={pctLabel}>
@@ -5578,6 +5578,11 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
             throw new Error(err?.error || `选择失败（HTTP ${res.status}）`);
           }
           setSelectReq(null);
+          if (req.action === 'session-resume') {
+            const { sessionId } = await res.json();
+            navigate(`/chat/${sessionId}`);
+            return;
+          }
           // 选完可能改了模型/Provider，通知下拉框刷新
           window.dispatchEvent(new CustomEvent('webModelsChanged'));
         }}

@@ -1,5 +1,5 @@
 // Claude Code Mobile - 自动会话管理
-import { SessionStore } from './persistence.mjs'
+import { sessionContextMetadata } from './persistence.mjs'
 
 // 默认自动保存间隔——导出供系统提示词引用，避免文档与实现漂移
 export const DEFAULT_AUTOSAVE_INTERVAL_MS = 30000
@@ -14,8 +14,7 @@ export function setupAutoSession(agent, getSessionId, sessionStore, options = {}
     title: getTitle(),
     savedAt: new Date().toISOString(),
     tokenUsage: agent.getTokenUsage(),
-    // 同 index.mjs：存 API 真值，重启后免估算
-    lastPromptTokens: agent.getLastPromptTokens?.() || 0,
+    ...sessionContextMetadata(agent),
     ...getMetadata(),
   })
 

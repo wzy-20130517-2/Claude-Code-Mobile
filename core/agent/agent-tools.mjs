@@ -298,7 +298,7 @@ export function setMemoryInvalidateHook(fn) {
 }
 
 export class MemoryTool extends Tool {
-  constructor(memoryPath = null, memoryLabel = 'CLAUDE.md') {
+  constructor(memoryPath = null, memoryLabel = 'CLAUDE.md', canUse = null) {
     super({
       name: 'Memory',
       description: `把重要信息写入 ${memoryLabel} 项目记忆文件（跨会话保留）。`
@@ -329,9 +329,12 @@ export class MemoryTool extends Tool {
     })
     this.memoryPath = memoryPath || null
     this.memoryLabel = memoryLabel
+    this.canUse = typeof canUse === 'function' ? canUse : () => true
   }
 
   async execute(input, ctx = {}) {
+    if (!this.canUse(ctx)) throw new Error('当前 nomemory 会话禁止使用 Memory 工具。')
+
     // 【2026-10-03】默认写到数据目录（CLAUDE.md 是用户数据，不进源码/版本库）
     const path = this.memoryPath || join(DATA_DIR, 'CLAUDE.md')
     const action = input.action || 'append'

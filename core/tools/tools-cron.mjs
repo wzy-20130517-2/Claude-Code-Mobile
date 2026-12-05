@@ -1,9 +1,9 @@
 // 定时任务工具（仿官方 ScheduleCronTool）：CronCreate / CronList / CronDelete
 import { Tool } from './tools.mjs'
-import { addCronTask, deleteCronTask, listCronTasks, computeNextCronRun, cronToHuman } from '../infra/cron.mjs'
+import { addCronTask, armScheduledWakeup, deleteCronTask, listCronTasks, computeNextCronRun, cronToHuman } from '../infra/cron.mjs'
 
 export class CronCreateTool extends Tool {
-  constructor() {
+  constructor({ bindSession = false } = {}) {
     super({
       name: 'CronCreate',
       description: '创建一个定时任务：到点自动执行一段 prompt。cron 用标准5字段（分 时 日 月 周），如 "0 9 * * *" 每天9点、"*/5 * * * *" 每5分钟。'
@@ -32,13 +32,15 @@ export class CronCreateTool extends Tool {
       searchHint: 'schedule a recurring or one-shot prompt',
       backgrounding: 'never',
     })
+    this.bindSession = bindSession
   }
-  async execute(input) {
+  async execute(input, ctx = {}) {
+    if (process.env.CLAUDE_CODE_DISABLE_CRON) throw new Error('当前环境的定时调度已关闭')
     try {
       // recurring 缺省为 true（官方语义）；只有显式传 false 才是一次性任务。
       // 这里不能写 !!input.recurring —— 那样缺省值变成 false，与官方相反。
       const recurring = input.recurring === undefined ? true : !!input.recurring
-      const t = addCronTask({ cron: input.cron, prompt: input.prompt, recurring, durable: !!input.durable })
+      const t = addCronTask({ cron: input.cron, prompt: input.prompt, recurring, durable: !!input.durable, sessionId: this.bindSession ? ctx.sessionId : null })
       const where = t.durable ? '已持久化（重启后还在）' : 'session级（退出即消失）'
       const kind = t.recurring ? `循环任务，每次触发后重算下次` : `一次性任务，触发后自动删除`
       return `已创建定时任务 ${t.id}（${t.human}）。${where}。${kind}。下次触发：${new Date(t.nextRun).toLocaleString('zh-CN')}。用 CronDelete 取消。`
@@ -64,8 +66,8 @@ export class CronListTool extends Tool {
     const tasks = listCronTasks()
     if (!tasks.length) return '暂无定时任务'
     const lines = tasks.map(t => {
-      const next = computeNextCronRun(t.cron, t.recurring ? (t.lastFiredAt ?? t.createdAt) : t.createdAt)
-      return `- ${t.id} [${t.recurring ? '循环' : '一次'}|${t.durable ? '持久' : 'session'}] ${cronToHuman(t.cron)} → 下次 ${next ? new Date(next).toLocaleString('zh-CN') : '无'}\n  ${String(t.prompt).slice(0, 80)}`
+      const next = t.atMs ?? computeNextCronRun(t.cron, t.recurring ? (t.lastFiredAt ?? t.createdAt) : t.createdAt)
+      return `- ${t.id} [${t.recurring ? '循环' : '一次'}|${t.durable ? '持久' : 'session'}] ${t.atMs ? '定时唤醒' : cronToHuman(t.cron)} → 下次 ${next === Infinity ? '当前轮结束后开始计时' : next ? new Date(next).toLocaleString('zh-CN') : '无'}\n  ${String(t.prompt).slice(0, 80)}`
     })
     return lines.join('\n')
   }
@@ -120,7 +122,7 @@ const MAX_WAKEUP_SECONDS = 86400
  * 底层复用同一套调度器（`core/infra/cron.mjs`），只是走 `atMs` 绝对时刻路径。
  */
 export class ScheduleWakeupTool extends Tool {
-  constructor({ getAgent = null } = {}) {
+  constructor() {
     super({
       name: 'ScheduleWakeup',
       description:
@@ -164,15 +166,12 @@ export class ScheduleWakeupTool extends Tool {
         return { valid: errors.length === 0, errors }
       },
     })
-    // 用来置位 agent._wakeupScheduled —— 让主循环本轮结束、释放进程。
-    // 拿不到实例时不置位：任务照样排定，只是本轮不会提前退出（退化成 CronCreate 的行为），
-    // 比整个工具报错好。
-    this.getAgent = getAgent
   }
 
-  async execute(input) {
+  async execute(input, ctx = {}) {
+    if (typeof ctx.afterRun !== 'function') throw new Error('当前 Agent 无法安排轮后唤醒')
+    if (process.env.CLAUDE_CODE_DISABLE_CRON) throw new Error('当前环境的定时调度已关闭')
     const seconds = Math.round(Number(input.delay_seconds))
-    const at = Date.now() + seconds * 1000
     const reason = input.reason ? String(input.reason).trim() : ''
     // reason 拼进 prompt 的第一行，这样醒来时能看到「当初为什么定这个时间」。
     // 不单独存字段：cron 任务结构里没有 reason，加字段要改存储格式和面板。
@@ -180,11 +179,10 @@ export class ScheduleWakeupTool extends Tool {
       ? `（定时唤醒｜原因：${reason}）\n${String(input.prompt)}`
       : String(input.prompt)
     try {
-      const t = addCronTask({ cron: '', prompt, recurring: false, durable: false, atMs: at })
-      // 置位让主循环在本轮无工具调用时结束 —— 这是它与 CronCreate 的本质区别：
-      // CronCreate 只排任务、本轮继续跑；ScheduleWakeup 排完就收工。
-      try { const a = this.getAgent?.(); if (a) a._wakeupScheduled = true } catch {}
-      return `已排定 ${t.human}唤醒（任务 ${t.id}）。本轮结束后会释放进程，到点 runtime 带着 prompt 重新唤醒你。\n`
+      const t = addCronTask({ cron: '', prompt, recurring: false, durable: false, atMs: Date.now() + seconds * 1000, sessionId: ctx.sessionId })
+      armScheduledWakeup(t.id, Infinity)
+      ctx.afterRun(() => armScheduledWakeup(t.id, Date.now() + seconds * 1000))
+      return `已安排本轮结束后 ${seconds} 秒唤醒（任务 ${t.id}）。到点后会把 prompt 交给此会话。\n`
         + `要取消用 CronDelete({id:"${t.id}"})。`
     } catch (e) {
       return `排定失败：${e.message}`

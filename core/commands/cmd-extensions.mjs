@@ -12,6 +12,7 @@ import { listPlugins, enablePlugin, disablePlugin } from '../integrations/plugin
 import { probePort } from '../api/status-probe.mjs'
 import { renderWordDiff } from '../ui/word-diff.mjs'
 import { normalizeProviderUrl } from '../api/provider-url.mjs'
+import { sessionContextMetadata } from '../session/persistence.mjs'
 // /config key=value 的 markdownTheme 分支要真的换色（只写配置字段不生效）
 import { setMarkdownTheme, markdownThemeNames } from '../ui/markdown.mjs'
 
@@ -721,6 +722,7 @@ export function cmdBranch(sessionStore, sessionId, agent, todos, args) {
     messages: agent.getHistory(),
     todos: todos.slice(),
     tokenUsage: agent.getTokenUsage(),
+    ...sessionContextMetadata(agent),
     branchedFrom: sessionId,
     branchedAt: new Date().toISOString(),
   }

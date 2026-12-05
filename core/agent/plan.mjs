@@ -720,7 +720,7 @@ export async function resumeSubagent(name, text, { signal = null, maxTurns = nul
 }
 
 export class SubAgentTool extends Tool {
-  constructor({ api, visionApi = null, systemPromptBase, getSystemPrompt = null, tools, onPermissionRequest, getSubagentTypes, cwd = null, sessionId = null, hookManager = null, parentMessages = null, bgIsolation = 'worktree' }) {
+  constructor({ api, visionApi = null, systemPromptBase, getSystemPrompt = null, tools, onPermissionRequest, getSubagentTypes, cwd = null, sessionId = null, hookManager = null, parentMessages = null, bgIsolation = 'worktree', logger = console }) {
     super({
       name: 'Agent',
       // 【2026-10-20 补编排纪律】原来这里只有一句「创建一个子 agent 独立完成任务」，
@@ -920,6 +920,7 @@ export class SubAgentTool extends Tool {
     this.hookManager = hookManager
     // 'worktree'（默认）时，后台子 Agent 未按 EnterWorktree 前不许写主 checkout。
     this.bgIsolation = bgIsolation === 'none' ? 'none' : 'worktree'
+    this.logger = logger
     // fork 类型要继承的父对话历史。
     // 传函数而不是数组：主对话的 messages 每轮都在变，构造时取快照会拿到旧历史；
     // 且 SubAgentTool 是长生命周期对象（registry 里只注册一次），快照必然过期。
@@ -1165,7 +1166,7 @@ export class SubAgentTool extends Tool {
             // 整个子 Agent 起不来 —— 退回不隔离，但要留痕提醒。
             agentWt = null
             try {
-              console.warn(`[bgIsolation] 无法为后台子 Agent 建隔离 worktree，已在共享工作区运行（${input.agent_name || input.description || type}）`)
+              this.logger?.warn?.(`[bgIsolation] 无法为后台子 Agent 建隔离 worktree，已在共享工作区运行（${input.agent_name || input.description || type}）`)
             } catch {}
           }
           if (agentWt) subCwd = agentWt.path
@@ -1177,6 +1178,7 @@ export class SubAgentTool extends Tool {
           tools: toolsWithExtend,
           maxTurns: cfg.maxTurns,
           onPermissionRequest: this.onPermissionRequest,
+          logger: this.logger,
           cwd: subCwd,
           sessionId: this.sessionId,
           effortOverride,

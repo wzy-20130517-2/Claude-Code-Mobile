@@ -23,7 +23,7 @@ import { setPhoneModePrompter, setPhoneFinishAction } from '../core/tools/tools-
 // 用不了那里的动态 deviceMod。
 import { loadDeviceConfig, saveDeviceConfig } from '../core/phone/device.mjs'
 import { startKeepalive, stopKeepalive, keepaliveStatus } from '../core/infra/web-keepalive.mjs'
-import { SessionStore, ClaudeMdLoader } from '../core/session/persistence.mjs'
+import { SessionStore, ClaudeMdLoader, sessionContextMetadata, restoreSessionContext } from '../core/session/persistence.mjs'
 import { MCPClient } from '../core/integrations/mcp-client.mjs'
 import { CompactService } from '../core/session/compact.mjs'
 import { CustomCommandLoader } from '../core/commands/custom-commands.mjs'
@@ -33,6 +33,7 @@ import { backupBeforeCompact } from '../core/session/compact-trash.mjs'
 import { listTrash, restoreTrash, clearTrash } from '../core/session/trash.mjs'
 import { MultiUndoStore } from '../core/session/undo-multi.mjs'
 import { HookManager } from '../core/infra/hooks.mjs'
+import { startCronScheduler } from '../core/infra/cron.mjs'
 // 轮数上限从单一真值源取，避免 Web 侧硬编码数字漂移
 import { NORMAL_MAX_TURNS } from '../core/agent/plan.mjs'
 import { normalizeProviderUrl, providerEndpointPreview } from '../core/api/provider-url.mjs'
@@ -106,6 +107,7 @@ const projectStore = new ProjectStore(DATA_DIR)
 // Web 自己的输入历史：HTTP 层捕获 slash / 普通消息，UserInputHistory 工具读同一份。
 const webInputHistory = new InputHistory(100, WEB_HISTORY_PATH, SESSION_ROOT)
 const runtimes = new Map()
+const taskNotifications = new Map()
 /**
  * QQ 桥实例（server.listen 里异步启动，所以先声明成 let）。
  *
@@ -363,9 +365,11 @@ function migrateStoredImageSessions() {
 migrateStoredImageSessions()
 
 function saveRuntime(runtime) {
-  // 真实 prompt_tokens 也一起存：会话从磁盘恢复后无需先发一轮请求就能显示准确上下文
-  const livePromptTokens = runtime.agent?.getLastPromptTokens?.() || 0
-  if (livePromptTokens > 0) runtime.lastPromptTokens = livePromptTokens
+  if (runtime.agent) Object.assign(runtime, sessionContextMetadata(runtime.agent))
+  if (runtime.context == null) {
+    runtime.context = runtime.history?.length ? Math.ceil(JSON.stringify(runtime.history).length / 4) : 0
+    runtime.contextApprox = runtime.context > 0
+  }
   store.save(runtime.id, {
     sessionId: runtime.id,
     title: runtime.title,
@@ -377,7 +381,8 @@ function saveRuntime(runtime) {
     todos: runtime.todos || [],
     workspacePath: runtime.workspacePath,
     research_mode: runtime.researchMode,
-    lastPromptTokens: Number(runtime.lastPromptTokens) || 0,
+    context: runtime.context ?? 0,
+    contextApprox: runtime.contextApprox === true,
     createdAt: runtime.createdAt,
     updatedAt: runtime.updatedAt || new Date().toISOString(),
     messages: sanitizeHistoryForStorage(runtime.history),
@@ -750,21 +755,16 @@ function toUiMessages(history = []) {
 function sessionPayload(runtime) {
   const history = runtime.agent?.getHistory?.() || runtime.history || []
   const { providerId, provider } = providerForRuntime(runtime)
-  // 上下文用量：优先用 API 返回的真实 prompt_tokens（和 CLI 的 /context 同源），
-  // 没有真实值时（会话刚从磁盘恢复、还没发过请求）退回字符估算。
   const config = loadWebConfig()
-  const livePromptTokens = runtime.agent?.getLastPromptTokens?.() || 0
-  const persistedPromptTokens = Number(runtime.lastPromptTokens) || 0
-  const realTokens = livePromptTokens || persistedPromptTokens
-  const estimatedTokens = Math.ceil(JSON.stringify(history || []).length / 4)
+  const { context, contextApprox } = runtime.agent ? sessionContextMetadata(runtime.agent) : runtime
   return {
     id: runtime.id, title: runtime.title || '新对话', providerId, model: modelForRuntime(runtime, provider), providerModel: provider?.model || '',
     workspacePath: runtime.workspacePath || loadWebSettings().workspacePath,
     research_mode: !!runtime.researchMode,
     thinking: runtime.thinking === undefined ? null : !!runtime.thinking,
     thinkingEffort: runtime.thinkingEffort || null,
-    contextTokens: realTokens || estimatedTokens,
-    contextTokensExact: realTokens > 0,
+    contextTokens: context ?? (history.length ? Math.ceil(JSON.stringify(history).length / 4) : 0),
+    contextTokensExact: context > 0 && !contextApprox,
     contextLimit: config.maxContextTokens || 1000000,
     createdAt: runtime.createdAt || null, updatedAt: runtime.updatedAt || null, running: !!runtime.running, messages: toUiMessages(history),
     // 中断残局：前端据此显示「上一轮被打断，点此继续」
@@ -799,6 +799,8 @@ function createRuntime({ title = '新对话', workspacePath, providerId, model, 
     thinkingEffort: thinkingEffort || undefined,
     workspacePath: workspacePath ? normalizeWorkspace(workspacePath) : loadWebSettings().workspacePath,
     researchMode: !!researchMode,
+    context: 0,
+    contextApprox: false,
     history: [],
     createdAt: new Date().toISOString(),
     updatedAt: null,
@@ -822,15 +824,7 @@ function createRuntime({ title = '新对话', workspacePath, providerId, model, 
 function createAndSaveRuntime(opts = {}) {
   const runtime = createRuntime(opts)
   runtimes.set(runtime.id, runtime)
-  store.save(runtime.id, {
-    sessionId: runtime.id, title: runtime.title, providerId: runtime.providerId,
-    model: runtime.model,
-    thinking: runtime.thinking === undefined ? null : runtime.thinking,
-    thinkingEffort: runtime.thinkingEffort || null,
-    workspacePath: runtime.workspacePath, research_mode: runtime.researchMode,
-    createdAt: runtime.createdAt, updatedAt: runtime.updatedAt,
-    messages: [], display: {},
-  })
+  saveRuntime(runtime)
   return runtime
 }
 
@@ -917,7 +911,8 @@ function getRuntime(id) {
     pendingQuestions: new Map(), steeringQueue: [], commandLoader: null, skillLoader: null, compactService: null,
     // SSE 断线补发用：自增序号 + 环形缓冲；lastActiveAt 供空闲淘汰判断
     eventSeq: 0, eventLog: [], lastActiveAt: Date.now(),
-    lastPromptTokens: Number(data.lastPromptTokens) || 0,
+    context: data.context ?? data.lastPromptTokens,
+    contextApprox: data.contextApprox === true,
   }
   // 【断连/重启后的残局识别】从磁盘恢复的会话没有活着的 agent（进程重启过，
   // 或者服务端被回收过）。但如果 history 末尾停在 tool_result / 半截 assistant 上，
@@ -1685,7 +1680,7 @@ async function executeSlashCommand(runtime, raw) {
     // 只有**真的读 ctx.agent** 的命令才放这里。
     // /load /save /rename /resume /delete 是纯会话元数据操作，不需要 agent
     // —— 放进来会让它们白白等一次 buildAgent（实测首次 28 秒）。
-    const NEEDS_AGENT = new Set(['branch', 'rewind', 'copy', 'clear', 'reset', 'new', 'clear-history', 'clear-restore', 'resume'])
+    const NEEDS_AGENT = new Set(['context', 'branch', 'rewind', 'copy', 'clear', 'reset', 'new', 'clear-history', 'clear-restore', 'resume'])
     if (NEEDS_AGENT.has(name)) {
       try { await buildAgent(runtime) } catch (e) {
         console.warn(`[web slash] /${name} 预备 agent 失败:`, e?.message || e)
@@ -2393,7 +2388,7 @@ async function buildAgent(runtime) {
   // Web 的 Bash 也是长任务主力（构建、测试），拦了会废掉一半用途。
   // 但 plan 模式下 Bash 的写操作会被 resolve 拦住（那是模式语义，不是工具特判）。
   const webPermManager = new PermissionManager()
-  const canRunWebTool = async (tool, input) => {
+  const canRunWebTool = async (tool, input, { cwd = runtime.workspacePath || process.cwd() } = {}) => {
     const name = tool?.name || String(tool || '')
     if (isolatedTools.has(name)) return false
     // Bash：走 resolve()，让 plan 只读约束和危险命令拦截都生效。
@@ -2403,12 +2398,13 @@ async function buildAgent(runtime) {
     // resolve() —— 放行语义没变（Bash 不在装饰工具表，default/acceptEdits
     // 都会走到最后 return true），只是把硬约束接上了。
     if (name === 'Bash') {
-      const r = webPermManager.resolve('Bash', input || {}, tool, runtime.workspacePath || process.cwd())
+      const r = webPermManager.resolve('Bash', input || {}, tool, cwd)
       return r.allowed
     }
     // 传 tool 实例（同 CLI）：破坏性判定要看参数，见 permissions.mjs resolve 的说明
     const r = webPermManager.resolve(name, input || {}, tool)
-    return r.allowed
+    if (!r.allowed || name !== 'Monitor' || !input?.command) return r.allowed
+    return webPermManager.resolve('Bash', input, runtime.toolkit?.registry.get('Bash'), cwd).allowed
   }
   // 【2026-10-06 加 options】前端弹窗支持选项按钮 + 自由输入框
   // （options 原来硬编码空数组 —— 前端拿不到选项，只能打字）。
@@ -2468,7 +2464,8 @@ async function buildAgent(runtime) {
   // 【2026-09-20 清理】原来这里传了 includeRestart: false —— 但 createEngineToolkit
   // 根本没有这个参数（Restart 工具 2026-08-25 就整个删了，CLI 也没有）。
   // 传一个不存在的参数会让人以为「Web 禁用了重启，CLI 有」，属于误导。
-  includeTermuxTools: true, includeScreencap: false, includePhoneTools: true, contextFiles: webContext, memoryPath: WEB_MEMORY_PATH, memoryLabel: 'Web Memory', systemPromptBase: sessionPrompt, sessionStartPrompt: WEB_SESSION_START_PROMPT,
+  includeScheduleWakeup: true,
+  includeTermuxTools: true, includeScreencap: false, includePhoneTools: true, logger: { log: t => emit(runtime, 'notice', { text: String(t) }), info: t => emit(runtime, 'notice', { text: String(t) }), warn: t => emit(runtime, 'notice', { text: String(t) }), error: t => emit(runtime, 'notice', { text: String(t) }) }, contextFiles: webContext, memoryPath: WEB_MEMORY_PATH, memoryLabel: 'Web Memory', systemPromptBase: sessionPrompt, sessionStartPrompt: WEB_SESSION_START_PROMPT,
   // 【2026-10-11】ImageGen 生成图后自动展示。Present 工具已下线，但
   // ImageGen 仍需要「产出可视内容」的通知通道 —— 发 image 事件（前端渲染内联图）。
   onPresent: payload => {
@@ -2547,6 +2544,8 @@ async function buildAgent(runtime) {
     // 【运行中插话 / mid-turn steering】agent.mjs 早就为此留了 pullSteering 钩子
     //（注释原文「Web mid-turn steering；CLI 可不传」），但 Web 服务端从没接上过 ——
     // 用户在生成中发的消息只能干等。这里把队列接上：每轮模型调用前取走全部待注入指令。
+    taskNotifications,
+    onTaskNotification: scheduleWebTaskNotification,
     pullSteering: () => {
       const q = runtime.steeringQueue || []
       if (!q.length) return []
@@ -2585,7 +2584,10 @@ async function buildAgent(runtime) {
       emit(runtime, 'tool_result', { id: block?.id, result: typeof result === 'string' ? result : JSON.stringify(result ?? '', null, 2), error: !!meta.error })
       // 【检查点】工具结果是天然的分段边界：这一步做完了，落一次盘
       try { runtime._autosave?.checkpoint?.() } catch {}
-    }, onTodoUpdate: todos => { runtime.todos = Array.isArray(todos) ? todos : []; runtime.lastTodos = runtime.todos; emit(runtime, 'todos', { todos: runtime.todos }) }, onUsage: usage => { const t = Number(usage?.promptTokens) || 0; if (t > 0) { runtime.lastPromptTokens = t; emit(runtime, 'context_size', { tokens: t, limit: config.maxContextTokens || 1000000, exact: true }) } } })
+    }, onTodoUpdate: todos => { runtime.todos = Array.isArray(todos) ? todos : []; runtime.lastTodos = runtime.todos; emit(runtime, 'todos', { todos: runtime.todos }) }, onUsage: () => {
+      const { context, contextApprox } = sessionContextMetadata(agent)
+      if (context > 0) emit(runtime, 'context_size', { tokens: context, limit: config.maxContextTokens || 1000000, exact: !contextApprox })
+    } })
   // 【实时指标】CLI 状态行每轮刷新「轮/首字/吞吐」，Web 原来完全没有这个反馈。
   // 这里在每轮结束时推一次（onTurnEnd），指标本身直接取 agent.getMetrics() —— 同源同口径。
   agent.onTurnEnd = (turns) => {
@@ -2593,7 +2595,8 @@ async function buildAgent(runtime) {
     // 【检查点】一个 turn = 一次响应 + 其工具全部完成，是最完整的落盘时机
     try { runtime._autosave?.checkpoint?.() } catch {}
   }
-  agent.setHistory(runtime.history || [])
+  if (runtime.history?.length) agent.setHistory(runtime.history)
+  restoreSessionContext(agent, runtime)
   // 【轮数提醒】agent 接近 maxTurns 时（剩 ≤10 轮）会触发一次。CLI 侧在终端打提示，
   // Web 原来完全没有 —— 用户只能等它停下来才从错误气泡里知道「到上限了」。
   // 提前上报一条事件，前端弹提示，用户可以从容决定 /deep 还是让它收尾。
@@ -2623,7 +2626,7 @@ async function buildAgent(runtime) {
         print: (text) => emit(runtime, 'notice', { text: String(text).replace(/\x1b\[[0-9;]*m/g, '') }),
       })
     } catch (e) {
-      console.warn('[web] autoCompact 失败:', e?.message || e)
+      emit(runtime, 'notice', { text: `[autoCompact] ${e?.message || e}` })
     }
   }
   // 把实例交给 toolkit：EnterDeepMode / ExitDeepMode 工具要能立刻改到它，
@@ -2633,7 +2636,28 @@ async function buildAgent(runtime) {
   runtime.agent = agent
   return agent
 }
-async function runMessage(runtime, content, attachments = []) {
+function scheduleWebTaskNotification(id) {
+  if (!taskNotifications.get(id)?.length) return
+  let runtime = runtimes.get(id)
+  if (!runtime) {
+    try { runtime = getRuntime(id) } catch (error) {
+      if (error.status !== 404) throw error
+      taskNotifications.delete(id)
+      return
+    }
+  }
+  if (runtime.running || runtime.notificationTimer || runtime.agent?.waitingForWakeup) return
+  runtime.notificationTimer = setTimeout(() => {
+    runtime.notificationTimer = null
+    if (runtimes.get(id) !== runtime || runtime.running || runtime.agent?.waitingForWakeup) return
+    if (!taskNotifications.get(id)?.length) return
+    void runMessage(runtime, '（系统通知：收到后台任务更新。）', [], { systemInput: true })
+      .catch(error => emit(runtime, 'error', { message: error.message }))
+  }, 100)
+  runtime.notificationTimer.unref?.()
+}
+
+async function runMessage(runtime, content, attachments = [], { systemInput = false } = {}) {
   if (runtime.running) throw Object.assign(new Error('当前会话正在生成'), { status: 409 })
   // runToken：旧任务延迟收尾时不能误清新任务的运行状态。
   const runToken = randomUUID()
@@ -2674,13 +2698,13 @@ async function runMessage(runtime, content, attachments = []) {
     } catch { }
     const prepared = prepareWebModelText(`${visibleContent}${commandContext}${hookInjection}`, runtime.workspacePath)
     const modelContent = prepared.modelText
-    if (!runtime.title || runtime.title === '新对话') runtime.title = visibleContent.replace(/\s+/g, ' ').trim().slice(0, 48) || '新对话'
+    if (!systemInput && (!runtime.title || runtime.title === '新对话')) runtime.title = visibleContent.replace(/\s+/g, ' ').trim().slice(0, 48) || '新对话'
     // 每轮重新取：Agent 上一轮调用 EnterPlanMode / EnterDeepMode 后本轮才能真正生效
     agent.systemPrompt = runtime.toolkit.getSystemPrompt()
     agent.maxTurns = runtime.toolkit.deepMode.getMaxTurns()
     emit(runtime, 'modes', { plan: !!runtime.toolkit.planMode.enabled, deep: !!runtime.toolkit.deepMode.enabled, maxTurns: agent.maxTurns })
     emit(runtime, 'run_start', { title: runtime.title, userIndex })
-    await agent.run(buildUserContent(modelContent, attachments), { signal: runtime.controller.signal })
+    await agent.run(buildUserContent(modelContent, attachments), { signal: runtime.controller.signal, hidden: systemInput })
     if (runtime.runToken !== runToken) return
     runtime.history = agent.getHistory()
     // 保存后的用户块内容是注入态，另存 uiText 让刷新后气泡仍只显示用户原话。
@@ -2725,6 +2749,7 @@ async function runMessage(runtime, content, attachments = []) {
     runtime.controller = null
     runtime.updatedAt = new Date().toISOString()
     saveRuntime(runtime)
+    scheduleWebTaskNotification(runtime.id)
   }
 }
 
@@ -3729,7 +3754,8 @@ const server = http.createServer(async (req, res) => {
           // 已初始化 Agent 时同步其内存历史；否则下轮 buildAgent 会从 runtime.history 读取。
           runtime.agent?.setHistory?.(runtime.history)
           // 旧 prompt_tokens 对截断后的历史已无效，下次由 API usage 或字符估算重新给值。
-          runtime.lastPromptTokens = 0
+          runtime.context = 0
+          runtime.contextApprox = false
           runtime.updatedAt = new Date().toISOString()
           saveRuntime(runtime)
           return json(res, 200, { ok: true, removed, fromIndex: cutIndex, session: sessionPayload(runtime) })
@@ -3751,6 +3777,11 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'POST' && action === 'command-select') {
           const body = await readBody(req)
           const { action: act, meta = {}, value } = body || {}
+          if (act === 'session-resume') {
+            if (typeof value !== 'string' || !/^[a-f0-9-]+$/i.test(value)) return json(res, 400, { error: '会话 ID 无效' })
+            if (!store.load(value, { quarantine: false })) return json(res, 404, { error: '会话不存在' })
+            return json(res, 200, { ok: true, sessionId: value })
+          }
           if (value === undefined || value === null) return json(res, 400, { error: '缺少 value' })
           if (act !== 'rerun') return json(res, 400, { error: `未知的选择动作: ${act}` })
           const cmd = String(meta.command || '').trim()
@@ -3773,6 +3804,7 @@ const server = http.createServer(async (req, res) => {
             runtime.history = [...(runtime.history || []),
               { role: 'user', content: rebuilt, hidden: true, webCommand: true },
               { role: 'assistant', content: [{ type: 'text', text: output }], isCommandOutput: true }]
+            runtime.agent?.setHistory(runtime.history, { preserveContext: true })
             runtime.updatedAt = new Date().toISOString()
             saveRuntime(runtime)
             emit(runtime, 'command_result', { content: output, refreshModels: !!result.refreshModels, session: sessionPayload(runtime) })
@@ -3851,7 +3883,7 @@ const server = http.createServer(async (req, res) => {
               // 缩进层级消失，读起来就"敷衍"了。
               // 这里打上 isCommandOutput 标记，前端据此改用 <pre> 保留原始格式。
               runtime.history = [...(runtime.agent?.getHistory() || runtime.history || []), { role: 'user', content: historyInput, hidden: true, webCommand: true }, { role: 'assistant', content: [{ type: 'text', text: output }], isCommandOutput: true }]
-              runtime.agent?.setHistory(runtime.history)
+              runtime.agent?.setHistory(runtime.history, { preserveContext: true })
               runtime.updatedAt = new Date().toISOString()
               saveRuntime(runtime)
               emit(runtime, 'command_result', { content: output, refreshModels: !!commandResult.refreshModels, session: sessionPayload(runtime) })
@@ -4042,6 +4074,14 @@ async function startQqBridgeIfNeeded({ force = false } = {}) {
 
 server.listen(PORT, HOST, () => {
   console.log(`Claude Code Mobile Web 后端: http://${HOST}:${PORT}`)
+  startCronScheduler((prompt, task) => {
+    if (!task.sessionId || (!runtimes.has(task.sessionId) && !store.list().includes(task.sessionId))) return false
+    const runtime = getRuntime(task.sessionId)
+    if (runtime.running) return false
+    void runMessage(runtime, `【定时任务 ${task.id}】${prompt}`, [], { systemInput: true })
+      .catch(error => emit(runtime, 'error', { message: error.message }))
+    return true
+  })
   // 【2026-10-08】自动压缩阈值走**共享配置**（README：「与 CLI 共享配置与会话数据」）。
   // auto-compact.mjs 读的 config.json 就是 CLI 那份 —— Web 不需要注入任何东西，
   // 两边天然一致（CLI 设的 Web 可见、Web 改的 CLI 生效）。
