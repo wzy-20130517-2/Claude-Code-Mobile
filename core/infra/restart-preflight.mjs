@@ -14,6 +14,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { DATA_DIR } from './paths.mjs'
 
 const require = createRequire(import.meta.url)
@@ -457,7 +458,7 @@ function findModuleLinkErrors(ts, file, root, state) {
   return errors
 }
 
-export async function runRestartPreflight(root = process.cwd()) {
+export async function runRestartPreflight(root = fileURLToPath(new URL('../../', import.meta.url))) {
   const projectRoot = resolve(root)
   const files = []
   const errors = []

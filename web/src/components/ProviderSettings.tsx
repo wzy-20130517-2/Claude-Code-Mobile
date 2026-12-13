@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Plus, Trash2, Check, Eye, EyeOff, RefreshCw, ChevronDown, ChevronRight, X, Globe, Image, Brain } from 'lucide-react';
+import { Plus, Trash2, Check, Eye, EyeOff, RefreshCw, ChevronDown, ChevronRight, X, Globe, Image, Brain, Video, AudioLines } from 'lucide-react';
 import { getProviders, createProvider, updateProvider, deleteProvider, testProviderWebSearch, getWebConfig, saveChatModelConfig, Provider, ProviderModel } from '../api';
 
 // Auto-detect provider info from URL.
@@ -932,9 +932,7 @@ const ProviderSettings: React.FC = () => {
                     value={(selected as any).baseUrl || selected.url || ''}
                     onChange={e => {
                       const newUrl = e.target.value;
-                      const det = detectProvider(newUrl);
                       const patch: Partial<Provider> = { baseUrl: newUrl };
-                      if (det && det.format !== selected.format) patch.format = det.format;
                       // URL change invalidates any previous test result — user must retest
                       patch.supportsWebSearch = false;
                       patch.webSearchStrategy = null;
@@ -987,17 +985,18 @@ const ProviderSettings: React.FC = () => {
                 {/* Format */}
                 <div>
                   <label className="text-[12px] text-claude-textSecondary mb-1.5 block font-medium">API 格式</label>
-                  <div className="flex gap-2">
-                    {(['openai', 'anthropic'] as const).map(f => (
+                  <div className="flex flex-wrap gap-2">
+                    {(['openai', 'anthropic', 'responses'] as const).map(f => (
                       <button
                         key={f}
-                        onClick={() => handleUpdate(selected.id, { format: f })}
-                        className={`px-3.5 py-1.5 rounded-lg text-[12px] font-medium transition-all ${selected.format === f
+                        aria-pressed={selected.protocol === f}
+                        onClick={() => handleUpdate(selected.id, { protocol: f })}
+                        className={`px-3.5 py-1.5 rounded-lg text-[12px] font-medium transition-all ${selected.protocol === f
                           ? 'bg-black/[0.05] dark:bg-white/[0.1] text-claude-text border border-claude-textSecondary/50'
                           : 'border border-claude-border/40 text-claude-textSecondary hover:text-claude-text hover:border-claude-textSecondary/30'
                           }`}
                       >
-                        {f === 'openai' ? 'OpenAI 兼容' : 'Anthropic'}
+                        {f === 'openai' ? 'OpenAI 兼容' : f === 'responses' ? 'Responses' : 'Anthropic'}
                       </button>
                     ))}
                   </div>
@@ -1189,6 +1188,30 @@ const ProviderSettings: React.FC = () => {
                     </div>
                   );
                 })()}
+
+                {(['video', 'audio'] as const).map(key => {
+                  const on = selected[key] === true;
+                  const Icon = key === 'video' ? Video : AudioLines;
+                  const label = key === 'video' ? '原生视频' : '原生音频';
+                  return (
+                    <div key={key} className={`rounded-[10px] border p-3 flex items-center gap-3 ${on ? 'border-[#387ee0]/40 bg-[#387ee0]/[0.04]' : 'border-claude-border/60'}`}>
+                      <Icon size={16} className={on ? 'text-[#387ee0]' : 'text-claude-textSecondary'} />
+                      <div className="flex-1 min-w-0">
+                        <div className="text-[12.5px] font-medium mb-0.5">{label}</div>
+                        <div className="text-[11px] text-claude-textSecondary/80 leading-relaxed">
+                          {on ? (key === 'video' ? '按模型请求发送视频片段的画面和声音。' : '音频发给当前模型。') : key === 'video' ? '只抽帧识图，不发送原视频。' : '拒绝音频输入并提示开启命令。'}
+                        </div>
+                      </div>
+                      <button type="button" role="switch" aria-label={label} aria-checked={on}
+                        onClick={() => handleUpdate(selected.id, { [key]: !on })}
+                        className={`flex-shrink-0 px-3 py-1.5 rounded-lg text-[12px] font-medium transition-colors border ${on
+                          ? 'bg-[#387ee0] text-white border-transparent hover:opacity-90'
+                          : 'border-claude-border text-claude-textSecondary hover:text-claude-text'}`}>
+                        {on ? '已开启 · 点击关闭' : '已关闭 · 点击开启'}
+                      </button>
+                    </div>
+                  );
+                })}
 
                 </SettingGroup>
 

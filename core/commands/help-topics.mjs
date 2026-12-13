@@ -27,6 +27,8 @@ export const HELP_TOPICS = {
                                  一行式：顺序无关；key 给多个 = 轮换池
 /config provider rm|rename|list      删除/重命名/列出 Provider
 /config vision on|off|set <id>  识图路由（本模型优先 / 指定兜底）
+/config video [on|off]        当前 Provider 原生视频输入（默认关，改用抽帧）
+/config audio [on|off]        当前 Provider 原生音频输入（默认关，拒绝音频）
 /config stream on|off         流式输出（默认 on）
 
 /model /url /name /key —— 统一语法（立即生效，无需重启）

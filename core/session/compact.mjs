@@ -1,4 +1,6 @@
 // Claude Code Mobile - 简单上下文压缩
+import { TraceStore } from '../api/trace.mjs'
+
 // 已移除缓存感知 / 不可变摘要段机制（易引发幻觉）。
 // 策略：把稳定前缀压缩成一段普通摘要，保留新鲜尾部；摘要不标"不可变"，后续可整体重写。
 
@@ -9,7 +11,7 @@ const NO_TOOLS_PREAMBLE = `CRITICAL: Respond with TEXT ONLY. Do NOT call any too
 - Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.
 - You already have all the context you need in the conversation above.
 - Tool calls will be REJECTED and will waste your only turn.
-- Your entire response must be plain text: an <analysis> block followed by a <summary> block.
+- Output only the final handoff inside a single <summary> block.
 
 `
 
@@ -24,10 +26,7 @@ const NO_TOOLS_PREAMBLE = `CRITICAL: Respond with TEXT ONLY. Do NOT call any too
 //   131072 → 用户下调
 //   65536  → 当前值（用户 2026-09-18 指定）
 //
-// 思考档位：摘要请求固定 'none'（关闭）。见 summarizeMessages 里的实测数据：
-// 同一输入 effort=max 输出 402 字符、medium 215 字符、none 23359 字符 ——
-// 开思考会把输出预算烧在 reasoning 上，正文只剩几百字符。
-// 双保险 —— 预算放宽 + 思考档位收敛，比单纯堆 max_tokens 稳。
+// 摘要固定 effort=none，输出预算与正文长度分开，不按字符截断。
 // 配置了 provider.maxOutputTokens 时，API 层仍会进一步夹取。
 export const SUMMARY_MAX_TOKENS = 65536
 // 【2026-10-20 取消输入截断】
@@ -73,7 +72,7 @@ const MICRO_NEVER_TOOLS = new Set([
   'TodoWrite',         // 任务状态本身就是要记住的东西
   'Memory',            // 同上
   'ImageGen',          // 生成结果不可复现（同 prompt 出图不同）
-  'ViewImage', 'ViewVideo', 'Screencap',  // 多模态，截断会破坏旁路注入
+  'ViewImage', 'ViewVideo', 'ViewAudio', 'Screencap',  // 多模态，截断会破坏旁路注入
 ])
 
 const MICRO_DEFAULTS = {
@@ -93,8 +92,9 @@ const DEFAULT_POLICY = {
 }
 
 export class CompactService {
-  constructor({ api, logger, policy } = {}) {
+  constructor({ api, logger, policy, useStream = () => true } = {}) {
     this.api = api
+    this.useStream = useStream
     this.logger = logger || console
     this.policy = { ...DEFAULT_POLICY, ...(policy || {}) }
   }
@@ -234,41 +234,14 @@ export class CompactService {
     const toKeep = messages.slice(-analysis.keepLast)
     if (!toSummarize.length) return { messages, summary:null, compacted:false, strategy:'noop', analysis }
 
-    const originalTokens = this._estimateTokens(toSummarize)
-    let summary = null
-    let strategy = 'summary'
-
-    if (options.summarize === false) {
-      summary = this._fallbackDigest(toSummarize)
-      strategy = 'fallback_digest'
-    } else {
-      // PTL（prompt too long）砍头重试：待摘块本身超长导致摘要请求失败时，
-      // 砍掉最旧的 1/4 再试（对齐官方 truncateHeadForPTLRetry）。最多砍 2 次。
-      let workSet = toSummarize
-      for (let ptl = 0; ptl <= 2; ptl++) {
-        summary = await this.summarizeMessages(workSet, options.customInstruction, abortSignal)
-        if (summary) {
-          if (ptl > 0) strategy = 'summary_ptl_retry'
-          break
-        }
-        // 空响应是中转站常见偶发故障，先原样重试一次（不砍头）
-        if (ptl === 0 && workSet.length === toSummarize.length) {
-          this.logger.info?.('[Compact] 首次摘要未成功，原样重试一次')
-          summary = await this.summarizeMessages(workSet, options.customInstruction, abortSignal)
-          if (summary) break
-        }
-        if (ptl < 2 && workSet.length > 8) {
-          const cut = Math.max(1, Math.floor(workSet.length / 4))
-          workSet = workSet.slice(cut)
-          this.logger.info?.(`[Compact] 疑似摘要请求超长，砍最旧 ${cut} 条重试 (${ptl + 1}/2)`)
-        }
-      }
-      if (!summary) {
-        summary = this._fallbackDigest(toSummarize)
-        strategy = 'fallback_summary'
-        this.logger.warn?.('[Compact] 摘要模型多次均失败，已降级为机械摘要（质量显著下降）')
-      }
-    }
+    throwIfAborted()
+    const originalTokens = analysis.chunkTokens
+    const strategy = options.summarize === false ? 'fallback_digest' : 'summary'
+    // 失败不能当作输入过长来删消息重试，更不能用机械摘要覆盖原历史。
+    const summary = options.summarize === false
+      ? this._fallbackDigest(toSummarize)
+      : await this.summarizeMessages(toSummarize, options.customInstruction, abortSignal)
+    throwIfAborted()
 
     // 【2026-10-21 摘要不截断】
     //
@@ -278,7 +251,8 @@ export class CompactService {
     // 实测一次 /compact 生成 23000+ 字符，被砍到 16000，丢了约 1/3。
     // 摘要本身就是「历史信息的浓缩」，再截一次等于二次有损压缩，没有理由。
     // 现在原样保留完整摘要（token 成本由压缩本身已经换取，不该在这里省）。
-    let trimmed = this._formatSummary(String(summary))
+    let trimmed = this._formatSummary(summary)
+    if (!trimmed || trimmed === 'Summary:' || trimmed.startsWith('<analysis>')) throw new Error('未收到有效摘要，原历史未替换')
 
     // compact 差集重注入：列出被摘要的消息里通过 Read/Grep/Glob 等读过的文件路径。
     // 压缩后模型引用这些路径时直接引摘要中的内容，不重复 Read。
@@ -328,7 +302,16 @@ export class CompactService {
   }
 
 
-  _estimateTokens(messages) { return Math.ceil(JSON.stringify(messages || []).length / 4) }
+  _estimateTokens(messages) {
+    // 图片按视觉成本粗估，不能把整个 base64 当文本算进压缩后的水位。
+    let images = 0
+    const text = JSON.stringify(messages || [], (_, value) => {
+      if (value?.type !== 'image_url') return value
+      images++
+      return null
+    })
+    return Math.ceil(text.length / 4) + images * 1500
+  }
 
   _getText(m) {
     if (typeof m?.content === 'string') return m.content
@@ -371,7 +354,10 @@ export class CompactService {
         // 砍到 240 只剩一行开头 —— 摘要模型根本看不到查到了什么，
         // 于是「今天调研过 claude.js」这件事在摘要里彻底消失。
         if (b.type === 'tool_use') return `[调用工具: ${b.name}(${JSON.stringify(b.input)})]`
-        if (b.type === 'tool_result') return `[工具结果${b.is_error?'(错误)':''}: ${String(b.content)}]`
+        if (b.type === 'tool_result') {
+          const result = Array.isArray(b.content) ? b.content.map(p => p.text ?? `[${p.type}]`).join('\n') : String(b.content)
+          return `[工具结果${b.is_error?'(错误)':''}: ${result}]`
+        }
         return `[${b.type}]`
       }).join(' ')
       return `${role}: `
@@ -382,11 +368,7 @@ export class CompactService {
 
 你的任务：为接下来的对话生成一份详细的交接摘要，让另一个 LLM 能无缝继续工作。摘要要完整保留继续开发所需的技术细节、代码模式和架构决策。
 
-在给出最终摘要前，先用 <analysis> 标签组织你的分析（这份草稿会在使用前被剥离，不影响上下文）：
-1. 按时间顺序逐条分析每条消息：用户的明确请求与意图；采取的方案；关键决策、技术概念、代码模式；具体细节（文件名、代码片段、函数签名、文件编辑）；遇到的错误及修复方式；特别注意用户纠正过的地方。
-2. 核对技术准确性和完整性。
-
-然后用 <summary> 标签输出摘要，包含以下九个部分：
+只输出最终的 <summary> 摘要，不输出草稿。按历史末尾的事实区分已完成和待办，包含以下九个部分：
 
 1. Primary Request and Intent：详细记录用户的所有明确请求和意图
 2. Key Technical Concepts：列出重要的技术概念、技术栈和框架
@@ -399,9 +381,6 @@ export class CompactService {
 9. Optional Next Step：与最近工作直接相关的下一步。必须引用最近对话的原文证明任务接续点，防止任务漂移。若上一任务已结束，不要自作主张列新步骤
 
 输出格式：
-<analysis>
-[你的逐条分析过程]
-</analysis>
 <summary>
 1. Primary Request and Intent: ...
 ...
@@ -411,56 +390,98 @@ export class CompactService {
 如果有额外的摘要指令（如用户自定义关注点），优先遵循这些指令。
 
 ${text}`
-    try {
-      // maxTokens 原为 500，装不下提示词要求的六个栏目 + 原样保留的路径/URL/命令，
-      // 模型只能靠删细节来适配限额。提到 1600 与 trimmed 的 1800 字符上限相称。
-      throwIfAborted()
-      // 【2026-10-21 摘要请求必须关思考】
-      //
-      // 原来写死 'medium'，实测（同一份 1019213 字符输入、同一个模型）：
-      //   effort=max     输出   402 字符  completion=488    reasoning=303
-      //   effort=medium  输出   215 字符  completion=244    reasoning=117
-      //   effort=none    输出 23359 字符  completion=12292  reasoning=0
-      // 开思考时输出只有几百字符，用户看到的就是「/compact 只生成几十个字」。
-      // 摘要任务是「按九段格式整理已有内容」，不需要推理，关掉即可。
-      const r = await this.api.createMessage({
-        system:'你是上下文摘要助手。只总结给定的历史对话块，先判断每项任务在历史末尾的最终状态，再输出事实记录。完成事项不得写成待办；没有原文证据不得制造未完成项或下一步。不得编造完成状态。',
-        messages:[{ role:'user', content:instruction }], maxTokens:SUMMARY_MAX_TOKENS,
-        abortSignal, thinkingEffort:'none',
-      })
-      const out = r?.choices?.[0]?.message?.content?.trim()
-      if (out) return out
-      this.logger.info?.('[Compact] 摘要模型返回空内容')
-      return null
-    } catch (e) {
-      // 用户主动取消（Ctrl+C）不吞：上抛给 compact() → 命令层提示"已取消"
-      if (e.message === 'CompactAborted') throw e
-      // API 层的 abort 是 Interrupted/ABORT_ERR —— 同样视为用户取消，转成 CompactAborted 上抛
-      if (abortSignal?.aborted || e.code === 'ABORT_ERR' || e.name === 'AbortError') {
-        throw new Error('CompactAborted')
+    throwIfAborted()
+    const api = this.api.clone?.({ noTools: true, maxRetries: 1 }) ?? this.api
+    const trace = new TraceStore({ logger: this.logger })
+    const startedAt = Date.now()
+    const stats = { chunks: 0, bytes: 0, events: 0, reasoningEvents: 0, textEvents: 0, textChars: 0, firstByteMs: null, firstEventMs: null, lastActivityMs: null }
+    const controller = new AbortController()
+    const request = {
+      system: '你是上下文摘要助手。只总结给定的历史对话块。完成事项不得写成待办；没有原文证据不得制造未完成项或下一步。不得编造完成状态。',
+      messages: [{ role: 'user', content: instruction }], tools: [],
+      maxTokens: SUMMARY_MAX_TOKENS, thinkingEffort: 'none', signal: controller.signal,
+    }
+    const stream = this.useStream() && typeof api.createMessageStream === 'function'
+    const totalMs = this.policy.summaryTimeoutMs ?? 600000
+    const idleMs = this.policy.summaryIdleMs ?? 300000
+    trace.emit('run_start', {
+      kind: 'compact', message_count: messages.length, input_bytes: Buffer.byteLength(instruction),
+      model: api.model, protocol: api.protocol, stream, max_tokens: request.maxTokens,
+      idle_ms: stream ? idleMs : null, total_ms: totalMs,
+    })
+    let idleTimer, totalTimer, cancel
+    let finished = false
+    request.onStreamActivity = bytes => {
+      if (finished) return
+      const elapsed = Date.now() - startedAt
+      stats.chunks++
+      stats.bytes += bytes
+      stats.lastActivityMs = elapsed
+      if (stats.firstByteMs === null) {
+        stats.firstByteMs = elapsed
+        trace.emit('compact_first_byte', { duration_ms: elapsed, bytes })
       }
-      // 524（CF 网关超时）/网络抖动：等 2s 重试一次。源站第二次通常更快（负载/缓存）。
-      if (/524|timeout|ETIMEDOUT|ECONNRESET|fetch failed/i.test(e.message) && !this._compactRetryDone) {
-        this._compactRetryDone = true
-        this.logger.info?.('[Compact] 摘要请求网关超时(524?)，2s 后重试一次')
-        await new Promise(r => setTimeout(r, 2000))
-        try {
-          const r2 = await this.api.createMessage({
-            system:'你是上下文摘要助手。只总结给定的历史对话块，先判断每项任务在历史末尾的最终状态，再输出事实记录。完成事项不得写成待办；没有原文证据不得制造未完成项或下一步。不得编造完成状态。',
-            messages:[{ role:'user', content:instruction }], maxTokens:SUMMARY_MAX_TOKENS,
-            abortSignal, thinkingEffort:'none',
-          })
-          const out2 = r2?.choices?.[0]?.message?.content?.trim()
-          if (out2) { this._compactRetryDone = false; return out2 }
-        } catch (e2) {
-          if (e2.message === 'CompactAborted') throw e2
-          this.logger.info?.(`[Compact] 重试仍失败: ${e2.message}`)
-        } finally {
-          setTimeout(() => { this._compactRetryDone = false }, 0)
+      idleTimer?.refresh()
+    }
+    const stopped = new Promise((_, reject) => {
+      cancel = () => reject(new Error('CompactAborted'))
+      abortSignal?.addEventListener('abort', cancel, { once: true })
+      totalTimer = setTimeout(() => reject(new Error(`摘要超时（总耗时超过 ${totalMs / 1000} 秒）`)), totalMs)
+      if (stream) idleTimer = setTimeout(() => reject(new Error(`摘要超时（连续 ${idleMs / 1000} 秒没有输出）`)), idleMs)
+    })
+    const collect = async () => {
+      let out = '', reason
+      if (stream) {
+        for await (const event of api.createMessageStream(request)) {
+          if (controller.signal.aborted) throw new Error('CompactAborted')
+          idleTimer.refresh()
+          const elapsed = Date.now() - startedAt
+          stats.events++
+          stats.lastActivityMs = elapsed
+          if (stats.firstEventMs === null) {
+            stats.firstEventMs = elapsed
+            trace.emit('compact_first_event', { duration_ms: elapsed, type: event.type })
+          }
+          if (event.type === 'parse_error') throw new Error(event.error || '摘要流解析失败')
+          if (event.type === 'reasoning' && event.text) stats.reasoningEvents++
+          if (event.type === 'text' && event.text) {
+            stats.textEvents++
+            stats.textChars += event.text.length
+            out += event.text
+          }
+          if (event.type === 'done') {
+            if (event.error) throw new Error(event.error)
+            reason = event.reason
+            break
+          }
         }
+        if (!reason && !out.trimEnd().endsWith('</summary>')) throw new Error('摘要流中断，未收到结束标记')
+      } else {
+        const response = await api.createMessage(request)
+        const choice = response?.choices?.[0]
+        out = choice?.message?.content || ''
+        reason = choice?.finish_reason
       }
-      this.logger.info?.(`[Compact] 摘要失败: ${e.message}`)
-      return null
+      if (reason && reason !== 'stop') throw new Error(`摘要未完成（${reason}）`)
+      if (!out.trim() || (out.includes('<summary>') && !/<summary>\s*\S[\s\S]*?<\/summary>/.test(out))) throw new Error('摘要为空或不完整')
+      return out.trim()
+    }
+    try {
+      const result = await Promise.race([collect(), stopped])
+      trace.end({ status: 'completed', ...stats })
+      return result
+    } catch (e) {
+      const error = abortSignal?.aborted ? new Error('CompactAborted') : e
+      const phase = api._lastPhase || {}
+      const httpStatus = error?.statusCode || Number(String(error?.message || '').match(/^HTTP (\d{3})/)?.[1]) || phase.status || null
+      trace.end({ status: abortSignal?.aborted ? 'interrupted' : 'failed', error_name: error?.name || 'Error', error_code: error?.code || null, http_status: httpStatus, phase: phase.phase || null, ...stats })
+      throw error
+    } finally {
+      finished = true
+      clearTimeout(idleTimer)
+      clearTimeout(totalTimer)
+      abortSignal?.removeEventListener('abort', cancel)
+      controller.abort()
     }
   }
 }

@@ -5,12 +5,19 @@ import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 
 export const MAX_BYTES = 4 * 1024 * 1024 // 单张 4MB（base64 后约 5.3MB）
-const MAX_VIDEO_BYTES = 100 * 1024 * 1024 // 视频 100MB
+export const MAX_VIDEO_BYTES = 100 * 1024 * 1024 // 视频 100MB
 // vision 模型对「解码后像素总数」有上限，长边过大即使文件不大也会被拒。
 // 长边缩到 1568px 内，是多数模型的安全区。
 const MAX_LONG_EDGE = 1568
 const ALLOWED = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'])
-const VIDEO_ALLOWED = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi'])
+const VIDEO_MIME = new Map([
+  ['.mp4', 'video/mp4'], ['.mov', 'video/quicktime'], ['.webm', 'video/webm'],
+  ['.mkv', 'video/x-matroska'], ['.avi', 'video/x-msvideo'], ['.m4v', 'video/mp4'],
+])
+
+export function videoMimeType(path) {
+  return VIDEO_MIME.get(extname(path).toLowerCase())
+}
 
 // ImageMagick 命令探测（缓存结果）
 let _imCmd // undefined=未探测, null=不可用, string=可用命令名
@@ -164,7 +171,7 @@ export function resolveImagePath(p) {
 /** 检查路径是否为支持的视频格式 */
 export function isVideoPath(p) {
   if (!p || typeof p !== 'string') return false
-  return VIDEO_ALLOWED.has(extname(p).toLowerCase())
+  return !!videoMimeType(p)
 }
 
 /**
@@ -221,9 +228,9 @@ export function extractVideoFrames(filePath, { maxFrames = 6, maxLongEdge = 1024
   const dur = getVideoDuration(abs) || 10
   const count = Math.min(Math.max(Math.floor(maxFrames), 1), 10)
 
-  // 均匀分布时间点：跳过开头 0.5s 和结尾 0.5s，中间均匀取 count 个点
-  const start = 0.5
-  const end = Math.max(start + 0.1, dur - 0.5)
+  // 短片不能固定跳过头尾各 0.5s，否则可能一帧都取不到。
+  const start = dur <= 1 ? 0 : 0.5
+  const end = dur - start
   const step = (end - start) / (count > 1 ? count - 1 : 1)
 
   const tmpDir = join(tmpdir(), `vframes-${Date.now()}`)
@@ -231,7 +238,7 @@ export function extractVideoFrames(filePath, { maxFrames = 6, maxLongEdge = 1024
 
   const frames = []
   for (let i = 0; i < count; i++) {
-    const ts = count === 1 ? (start + end) / 2 : start + step * i
+    const ts = dur <= 1 ? dur * i / count : count === 1 ? (start + end) / 2 : start + step * i
     const framePath = join(tmpDir, `frame_${i.toString().padStart(2, '0')}.jpg`)
     // 抽帧：缩放到 maxLongEdge 内，JPEG quality 85
     const vf = `scale='min(${maxLongEdge},iw)':'min(${maxLongEdge},ih)':force_original_aspect_ratio=decrease`
@@ -242,6 +249,7 @@ export function extractVideoFrames(filePath, { maxFrames = 6, maxLongEdge = 1024
         '-i', abs,
         '-frames:v', '1',
         '-vf', vf,
+        '-pix_fmt', 'yuvj420p',
         '-q:v', '3',
         framePath
       ], { timeout: 15000 })

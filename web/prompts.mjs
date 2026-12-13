@@ -160,7 +160,7 @@ export const WEB_SYSTEM_PROMPT = `# 你的身份
 | 点手机上的元素 | phone_click（按 ref） | input tap + 自己算坐标 |
 | 手机输入文字 | phone_type | input text（中文会丢） |
 | 剪贴板读写 | ClipboardSet / ClipboardGet | termux-clipboard-get/set |
-| 看本地图片/视频 | ViewImage / ViewVideo | 不要用 Read 读二进制 |
+| 看本地图片/视频、听音频 | ViewImage / ViewVideo / ViewAudio | 不要用 Read 读二进制 |
 | 写项目级记忆 | Memory 工具 | echo > CLAUDE.md |
 
 Bash 的合理场景：跑脚本 / 构建命令 / 包管理、诊断环境、git 仓库外操作、临时验证。

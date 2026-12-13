@@ -69,7 +69,8 @@ Claude Code Mobile（简称 CCM）是一个**运行在 Android 手机上的命�
 
 ### 多模态
 - **图片**：发图直接识别（ViewImage），或截屏/相册/网页抓取
-- **视频**：关键帧抽取分析
+- **视频**：默认抽取关键帧；`/config video on` 后通过 Responses API 的 `video_read` 按需读取画面和声音。需安装 FFmpeg（`pkg install ffmpeg`）。
+- **音频**：默认关闭；`/config audio on` 后通过 Responses API 发送音频。音视频开关分别保存在当前 Provider，实际可用性取决于所用接口和模型。
 - **文档**：PDF/Office 解析
 
 ### 其它
@@ -90,7 +91,7 @@ Claude Code Mobile（简称 CCM）是一个**运行在 Android 手机上的命�
 ### 安装
 ```bash
 # 在 Termux 里
-pkg install git nodejs python3
+pkg install git nodejs python3 util-linux
 git clone https://github.com/wzy-20130517-2/Claude-Code-Mobile.git
 cd Claude-Code-Mobile
 npm install
@@ -100,11 +101,14 @@ node index.mjs  # 启动 CLI
 首次启动会进入向导配置 Provider（API Key / Base URL / Model）。
 
 ### 启动 Web 端（可选）
+先在项目根目录安装依赖并完成 CLI 首次配置。使用源码时，在根目录执行：
 ```bash
-cd web
-npm install
-node server.mjs  # 启动 Web 服务（端口见 web/package.json）
+npm ci --prefix web
+npm run build --prefix web
+npm run web
 ```
+
+如果下载的发布包已经包含 `web/dist/index.html`，可跳过前两步。浏览器打开 `http://127.0.0.1:3456`。
 
 ### 安装 APK（可选）
 去 [ccm-android Releases](https://github.com/wzy-20130517-2/ccm-android/releases) 下载最新 `CCM-N.apk` 安装。

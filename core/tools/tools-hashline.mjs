@@ -1,14 +1,16 @@
 // Claude Code Mobile - Hashline 工具集
 // 基于 hashline 锚点系统的 Read/Edit/Grep 工具
-// anchor 格式: "行号:local"（如 "22:abc"），编辑时验证行未被改动
+// anchor 格式: "行号:local"（如 "22:abcde"），编辑时验证行未被改动
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs'
-import { resolve, join, basename } from 'node:path'
+import { readFileSync, existsSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { Tool } from './tools.mjs'
 import {
-  generateAnchor, generateAnchors, parseAnchor, validateAnchor,
-  findShifted, formatHashlineContent, lineHash, encodeHash
+  generateAnchor, parseAnchor, validateAnchor,
+  findShifted, splitFileLines, formatHashlineContent
 } from './hashline.mjs'
+import { saveTextEdit } from './file-tools.mjs'
+import { scanTextFiles } from './search-tools.mjs'
 
 // ─── HashlineRead ──────────────────────────────────────────────
 export class HashlineReadTool extends Tool {
@@ -27,6 +29,10 @@ export class HashlineReadTool extends Tool {
       },
       isReadOnly: () => true,
       isConcurrencySafe: () => true,
+      validateInput: ({ file_path, offset = 1, limit = 1 }) => {
+        if (!file_path) return 'file_path 必填'
+        if (![offset, limit].every(n => Number.isSafeInteger(n) && n > 0)) return 'offset 和 limit 必须是正整数'
+      },
     })
   }
 
@@ -44,19 +50,20 @@ export class HashlineEditTool extends Tool {
   constructor(undoStore) {
     super({
       name: 'HashlineEdit',
-      description: '使用 hashline 锚点精确编辑文件。每个编辑操作需要 anchor（从 HashlineRead 获取）验证目标行未改动。支持 replace（替换行）、insert_after（在某行后插入）、write（整个文件重写）。多操作批量执行（bottom-up）。anchor 过期会报错并返回当前内容的新 anchor。',
+      description: '使用 HashlineRead 或 HashlineGrep 的锚点编辑文件。批量编辑都按原始行号定位，重叠或锚点过期时整批拒绝。同一位置的插入保持输入顺序。write 只能单独使用。',
       input_schema: {
         type: 'object',
         properties: {
           file_path: { type: 'string', description: '文件路径' },
           edits: {
             type: 'array',
-            description: '编辑操作列表（bottom-up 执行）',
+            description: '编辑操作列表，按原文件的锚点定位',
             items: {
               type: 'object',
+              required: ['op', 'content'],
               properties: {
                 op: { type: 'string', enum: ['replace', 'insert_after', 'write'], description: '操作类型' },
-                anchor: { type: 'string', description: '锚点字符串（如 "22:abc"），insert_after 可用 "0:" 表示文件开头，"EOF" 表示文件末尾。write 不需要' },
+                anchor: { type: 'string', description: '锚点字符串（如 "22:abcde"），insert_after 可用 "0:" 表示文件开头，"EOF" 表示文件末尾。write 不需要' },
                 end_anchor: { type: 'string', description: 'replace 范围结束锚点（可选，用于批量替换多行）' },
                 content: { type: 'string', description: '替换/插入的新内容。replace 空字符串=删除行' },
               },
@@ -73,43 +80,33 @@ export class HashlineEditTool extends Tool {
 
   async execute(input, ctx = {}) {
     const { file_path, edits } = input
+    if (!file_path || !Array.isArray(edits) || !edits.length) return '错误: file_path 和非空 edits 数组必填'
     const absPath = resolve(ctx.cwd || process.cwd(), file_path)
     if (!existsSync(absPath)) return `错误: 文件不存在: ${file_path}`
     const content = readFileSync(absPath, 'utf-8')
-    // undo 快照：在修改前保存旧内容
-    if (this.undoStore) this.undoStore.saveSnapshot(absPath, content)
-    const lines = content.split('\n')
-    // 去掉末尾空元素（文件以 \n 结尾时）
-    let trailingNl = ''
-    if (lines.length > 1 && lines[lines.length - 1] === '') {
-      lines.pop()
-      trailingNl = '\n'
-    }
-
-    // 解析并验证所有 anchor，收集有效操作
+    const lines = splitFileLines(content)
     const ops = []
     for (const edit of edits) {
+      if (typeof edit?.content !== 'string') return '错误: 每个操作必须提供字符串 content，删除行请显式传空字符串'
+      if (edit.op !== 'replace' && edit.end_anchor !== undefined) return '错误: 只有 replace 能指定 end_anchor'
       if (edit.op === 'write') {
-        ops.push({ type: 'write', content: edit.content || '' })
-        continue
+        if (edits.length !== 1 || edit.anchor !== undefined) return '错误: write 必须单独使用，不能指定锚点'
+        if (content === edit.content) return '内容相同，文件未改动。'
+        saveTextEdit(absPath, content, edit.content, this.undoStore)
+        const count = splitFileLines(edit.content).length
+        return `已写入 ${count} 行。` + (count ? `\n\n新内容前 ${Math.min(count, 10)} 行:\n${formatHashlineContent(edit.content, 1, 10)}` : '')
       }
-
-      // 特殊 anchor: "0:" = BOF, "EOF" = 文件末尾
+      if (edit.op !== 'insert_after' && edit.op !== 'replace') return `错误: 无效的编辑操作 ${edit.op}`
       if (edit.anchor === '0:' || edit.anchor === 'EOF') {
-        if (edit.op === 'insert_after') {
-          ops.push({
-            type: 'insert_after',
-            line: edit.anchor === 'EOF' ? lines.length + 1 : 0,
-            content: edit.content || '',
-            special: edit.anchor,
-          })
-        }
+        if (edit.op !== 'insert_after') return '错误: 0: 和 EOF 只能用于 insert_after'
+        const at = edit.anchor === 'EOF' ? lines.length : 0
+        ops.push({ start: at, end: at, content: edit.content })
         continue
       }
 
       const anchor = parseAnchor(edit.anchor)
       if (!anchor) {
-        return `错误: 无效的 anchor: "${edit.anchor}"。格式应为 "行号:local"（如 "22:abc"）`
+        return `错误: 无效的 anchor: "${edit.anchor}"。格式应为 "行号:local"（如 "22:abcde"）`
       }
 
       // 验证 anchor
@@ -132,82 +129,53 @@ export class HashlineEditTool extends Tool {
 
       if (edit.op === 'replace') {
         let endLine = anchor.line
-        if (edit.end_anchor) {
+        if (edit.end_anchor !== undefined) {
           const endAnchor = parseAnchor(edit.end_anchor)
           if (!endAnchor) return `错误: 无效的 end_anchor: "${edit.end_anchor}"`
           const endStatus = validateAnchor(endAnchor, lines)
           if (endStatus !== 'valid') return `错误: end_anchor ${edit.end_anchor} 已过期或无效`
           endLine = endAnchor.line
         }
-        ops.push({ type: 'replace', start: anchor.line, end: endLine, content: edit.content || '' })
-      } else if (edit.op === 'insert_after') {
-        ops.push({ type: 'insert_after', line: anchor.line, content: edit.content || '' })
+        if (endLine < anchor.line) return '错误: end_anchor 不能早于起始锚点'
+        ops.push({ start: anchor.line - 1, end: endLine, content: edit.content })
+      } else {
+        ops.push({ start: anchor.line, end: anchor.line, content: edit.content })
       }
     }
 
-    // write 操作：直接重写整个文件
-    if (ops.length === 1 && ops[0].type === 'write') {
-      writeFileSync(absPath, ops[0].content)
-      const newLines = ops[0].content.split('\n')
-      const snippetStart = 1
-      const snippetEnd = Math.min(newLines.length, 10)
-      const snippet = []
-      for (let i = snippetStart - 1; i < snippetEnd; i++) {
-        snippet.push(`${generateAnchor(newLines[i], i + 1)}→${newLines[i]}`)
-      }
-      return `已写入 ${newLines.length} 行。\n\n新内容前 ${snippetEnd} 行:\n${snippet.join('\n')}`
+    // [start, end) 是原文件区间。零宽插入排在同起点的替换前，彼此保持提交顺序。
+    ops.sort((a, b) => a.start - b.start || a.end - b.end)
+    const breaks = content.match(/\r?\n/g) ?? []
+    const defaultEol = breaks[0] ?? '\n'
+    const chunks = []
+    let cursor = 0
+    const copyUntil = end => {
+      for (; cursor < end; cursor++) chunks.push(lines[cursor], breaks[cursor] ?? defaultEol)
     }
-
-    // 按 start 行号降序排列（bottom-up 避免行号偏移）
-    ops.sort((a, b) => {
-      const aLine = a.type === 'insert_after' ? a.line : a.start
-      const bLine = b.type === 'insert_after' ? b.line : b.start
-      return bLine - aLine
-    })
-
-    // 应用操作
-    let applied = 0
     for (const op of ops) {
-      if (op.type === 'replace') {
-        const startIdx = op.start - 1
-        const endIdx = op.end - 1
-        const newContent = op.content || ''
-        const newLines = newContent ? newContent.split('\n') : []
-        lines.splice(startIdx, endIdx - startIdx + 1, ...newLines)
-        applied++
-      } else if (op.type === 'insert_after') {
-        if (op.special === 'EOF' || op.line === 0) {
-          // 文件开头或末尾
-          if (op.line === 0) {
-            const newLines = op.content.split('\n')
-            lines.unshift(...newLines)
-          } else {
-            const newLines = op.content.split('\n')
-            lines.push(...newLines)
-          }
-        } else {
-          const insertIdx = op.line // 0-based: 在 op.line 之后插入
-          const newLines = op.content.split('\n')
-          lines.splice(insertIdx, 0, ...newLines)
-        }
-        applied++
+      if (op.start < cursor) return `错误: 第 ${op.start + 1} 行附近的编辑范围重叠，文件未改动。`
+      copyUntil(op.start)
+      const eol = breaks[op.end - 1] ?? breaks[op.start] ?? defaultEol
+      if (op.content) {
+        for (const line of splitFileLines(op.content)) chunks.push(line, eol)
+      } else if (op.start === op.end) {
+        chunks.push('', eol)
       }
+      cursor = op.end
     }
+    copyUntil(lines.length)
+    if (!content.endsWith('\n')) chunks.pop()
+    const newContent = chunks.join('')
+    if (newContent === content) return '内容相同，文件未改动。'
+    saveTextEdit(absPath, content, newContent, this.undoStore)
 
-    const newContent = lines.join('\n') + trailingNl
-    writeFileSync(absPath, newContent)
-
-    // 生成编辑区域的新 anchor snippet
-    const firstOp = ops[ops.length - 1] // 最后一个 = 行号最小的
-    const focusLine = firstOp.type === 'insert_after' ? firstOp.line : firstOp.start
-    const ctxStart = Math.max(0, focusLine - 4)
-    const ctxEnd = Math.min(lines.length, focusLine + 5)
-    const snippet = []
-    for (let i = ctxStart; i < ctxEnd; i++) {
-      snippet.push(`${generateAnchor(lines[i], i + 1)}→${lines[i]}`)
-    }
-
-    return `已应用 ${applied} 个编辑操作。\n\n编辑区域附近（行 ${ctxStart + 1}-${ctxEnd}）:\n${snippet.join('\n')}`
+    const count = Math.ceil(chunks.length / 2)
+    const summary = `已应用 ${ops.length} 个编辑操作。`
+    if (!count) return summary + '文件已清空。'
+    const focus = Math.min(ops[0].start + 1, count)
+    const start = Math.max(1, focus - 3)
+    const end = Math.min(count, focus + 5)
+    return `${summary}\n\n编辑区域附近（行 ${start}-${end}）:\n${formatHashlineContent(newContent, start, end - start + 1)}`
   }
 }
 
@@ -216,7 +184,7 @@ export class HashlineGrepTool extends Tool {
   constructor() {
     super({
       name: 'HashlineGrep',
-      description: '搜索文件内容，结果带 hashline 锚点。可用搜索到的 anchor 直接在 HashlineEdit 中编辑，无需先读取文件。支持正则表达式。',
+      description: '正则搜索文件或目录，最多返回 200 条。格式为「文件路径:行号:hash→内容」，其中「行号:hash」可直接用于 HashlineEdit。',
       input_schema: {
         type: 'object',
         properties: {
@@ -228,60 +196,31 @@ export class HashlineGrepTool extends Tool {
       },
       isReadOnly: () => true,
       isConcurrencySafe: () => true,
+      maxResultSizeChars: 100_000,
+      validateInput: ({ pattern }) => {
+        if (typeof pattern !== 'string' || !pattern) return 'pattern 必须是非空字符串'
+      },
     })
   }
 
   async execute(input, ctx = {}) {
-    const { pattern, path: searchPath, include } = input
-    const cwd = searchPath
-      ? resolve(ctx.cwd || process.cwd(), searchPath)
-      : (ctx.cwd || process.cwd())
-
-    // JS 原生搜索（不依赖系统 grep，兼容 Termux）
-    const root = resolve(cwd)
+    const root = resolve(ctx.cwd || process.cwd(), input.path || '.')
     let regex
-    try { regex = new RegExp(pattern) } catch (e) { return `Invalid regex: ${e.message}` }
-    let fileFilter = null
-    if (include) {
-      // glob 转 regex：*.mjs → .*\.mjs
-      const globRegex = include.replace(/\./g, '\\.').replace(/\*/g, '.*').replace(/\?/g, '.')
-      try { fileFilter = new RegExp(globRegex) } catch {}
-    }
-
-    const fileCache = new Map() // path → lines[]
-    const outputLines = []
-    let matchCount = 0
-
-    const walk = (dir) => {
-      let entries
-      try { entries = readdirSync(dir) } catch { return }
-      for (const e of entries) {
-        if (e.startsWith('.') || e === 'node_modules') continue
-        const full = join(dir, e)
-        let s
-        try { s = statSync(full) } catch { continue }
-        if (s.isDirectory()) { walk(full); continue }
-        if (fileFilter && !fileFilter.test(e)) continue
-
-        let content
-        try { content = readFileSync(full, 'utf-8') } catch { continue }
-        const lines = content.split('\n')
-        if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
-        fileCache.set(full, lines)
-
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i].search(regex) !== -1) {
-            const anchor = generateAnchor(lines[i], i + 1)
-            outputLines.push(`${full}:${i + 1}:${anchor}:${lines[i]}`)
-            matchCount++
-            if (matchCount >= 200) return
-          }
+    try { regex = new RegExp(input.pattern) } catch (e) { return `Invalid regex: ${e.message}` }
+    const rows = []
+    let more = false
+    const { notices } = await scanTextFiles(root, { glob: input.include }, (full, content) => {
+      const lines = splitFileLines(content)
+      for (let i = 0; i < lines.length; i++) {
+        if (!regex.test(lines[i])) continue
+        if (rows.length === 200) {
+          more = true
+          return false
         }
+        rows.push(`${full}:${generateAnchor(lines[i], i + 1)}→${lines[i]}`)
       }
-    }
-    walk(root)
-
-    if (outputLines.length === 0) return '没有找到匹配结果'
-    return outputLines.join('\n')
+    })
+    if (more) rows.push('[已截断：只显示前 200 条匹配，请缩小 path 或 include 范围。]')
+    return [...rows, ...notices].join('\n') || '没有找到匹配结果'
   }
 }

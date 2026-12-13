@@ -1,10 +1,10 @@
 // Claude Code Mobile - 跨文件 Undo（持久化索引）
 // 索引: undo-index.json；快照内容: 同目录独立文件
-// 根目录固定在包安装目录下（不依赖 process.cwd()），避免工作区切换丢索引
-import { existsSync, writeFileSync, readFileSync, mkdirSync, unlinkSync } from 'node:fs'
-import { join, resolve, basename } from 'node:path'
+// 快照目录与工作区无关，不能据此判断被编辑文件所属的 Git 仓库。
+import { existsSync, writeFileSync, readFileSync, mkdirSync, unlinkSync, statSync, chmodSync, lstatSync, realpathSync } from 'node:fs'
+import { join, resolve, basename, dirname } from 'node:path'
 import { atomicWrite } from '../infra/atomic.mjs'
-import { isGitRepo, autoCommit, resetToCommit, listSessionCommits } from '../infra/git-checkpoint.mjs'
+import { createHash, randomUUID } from 'node:crypto'
 import { DATA_DIR } from '../infra/paths.mjs'
 
 // 50 太少：一轮多文件改动（MultiEdit + 几次 Write）就能吃掉十几条，
@@ -25,23 +25,13 @@ export class MultiUndoStore {
     this.indexFile = join(this.rootDir, 'undo-index.json')
     if (!existsSync(this.rootDir)) mkdirSync(this.rootDir, { recursive: true })
     this.snapshots = []
-    this.gitRoot = null  // 检测到的 git 仓库根目录（缓存）；null=非 git 环境
+    this.groupDepth = 0
+    this.groupEnd = null
     this._loadIndex()
   }
 
-  // 检测工作区是否是 git 仓库（懒检测 + 缓存）
-  _detectGit() {
-    if (this.gitRoot !== null) return this.gitRoot
-    try {
-      // 包目录的上一级（claude-code-mobile 项目根）作为工作目录
-      const candidate = resolve(this.rootDir, '..', '..')
-      this.gitRoot = isGitRepo(candidate) ? candidate : false
-    } catch { this.gitRoot = false }
-    return this.gitRoot
-  }
-
   init() {
-    this._maybeCleanup(true)
+    if (!this.indexError) this._saveIndex(this.snapshots)
   }
 
   _resolveSnapshotFile(entryPath) {
@@ -56,217 +46,195 @@ export class MultiUndoStore {
 
   _loadIndex() {
     try {
-      if (!existsSync(this.indexFile)) {
-        this.snapshots = []
-        return
+      if (!existsSync(this.indexFile)) return
+      const { snapshots } = JSON.parse(readFileSync(this.indexFile, 'utf8'))
+      if (!Array.isArray(snapshots)) throw new Error('缺少 snapshots 数组')
+      const entries = []
+      let group = null
+      const closeGroup = end => {
+        if (!group) return
+        if (entries.at(-1) === group) entries.pop()
+        else entries.push(end ?? { type: 'group_end', timestamp: entries.at(-1).timestamp })
+        group = null
       }
-      const data = JSON.parse(readFileSync(this.indexFile, 'utf-8'))
-      if (!Array.isArray(data.snapshots)) {
-        this.snapshots = []
-        return
+      for (const s of snapshots) {
+        if (s.type === 'group_start') {
+          closeGroup()
+          entries.push(s)
+          group = s
+        } else if (s.type === 'group_end') {
+          closeGroup(s)
+        } else if (s.type === 'file' && s.path && s.file) {
+          // 缺失的快照不能从组中剔除，否则重载后会把不完整的恢复当成成功。
+          entries.push({ ...s, path: resolve(s.path), file: this._resolveSnapshotFile(s.file) ?? s.file })
+        } else {
+          throw new Error('无效的快照记录')
+        }
       }
-      let changed = false
-      this.snapshots = data.snapshots.map(s => {
-        if (s.type !== 'file') return s
-        const fixed = this._resolveSnapshotFile(s.file)
-        if (!fixed) {
-          changed = true
-          return null
-        }
-        if (fixed !== s.file) changed = true
-        return {
-          ...s,
-          file: fixed,
-          path: s.path ? resolve(s.path) : s.path,
-        }
-      }).filter(Boolean)
-      if (changed) this._flushIndex()
-    } catch {
-      this.snapshots = []
+      closeGroup()
+      this.snapshots = entries
+    } catch (e) {
+      this.indexError = new Error(`撤销索引读取失败，原索引已保留：${e.message}`)
     }
   }
 
-  _flushIndex() {
-    try {
-      // 原子写：索引文件半写损坏会丢失所有回滚点，必须 tmp+rename
-      atomicWrite(
-        this.indexFile,
-        JSON.stringify({ snapshots: this.snapshots, savedAt: Date.now() }),
-        'utf-8'
-      )
-    } catch {}
+  _commitIndex(snapshots) {
+    if (this.indexError) throw this.indexError
+    atomicWrite(this.indexFile, JSON.stringify({ snapshots, savedAt: Date.now() }))
+    this.snapshots = snapshots
   }
 
   _deleteSnapshotFile(snapshotPath) {
     try { if (snapshotPath && existsSync(snapshotPath)) unlinkSync(snapshotPath) } catch {}
   }
 
-  _maybeCleanup(aggressive = false) {
-    if (!aggressive) return
-    const now = Date.now()
-    const fileSnaps = this.snapshots.filter(s => s.type === 'file')
-    const expired = new Set()
-    for (const s of fileSnaps) {
-      if (now - (s.timestamp || 0) > TTL_MS) {
-        expired.add(s.file)
-        this._deleteSnapshotFile(s.file)
+  _saveIndex(entries) {
+    // 保留期和数量限制都按整个操作淘汰，单个大组不能只保留后半组。
+    const cutoff = Date.now() - TTL_MS
+    let count = 0
+    let start = entries.length
+    while (start > 0) {
+      let i = start - 1
+      const grouped = entries[i].type === 'group_end'
+      if (grouped) {
+        while (i > 0 && entries[i - 1].type === 'file') i--
+        i--
       }
+      const size = start - i - (grouped ? 2 : 0)
+      if (entries[start - 1].timestamp < cutoff || (count && count + size > MAX_SNAPSHOTS)) break
+      count += size
+      start = i
     }
-    let keepFiles = fileSnaps.filter(s => !expired.has(s.file))
-    if (keepFiles.length > MAX_SNAPSHOTS) {
-      const drop = keepFiles.slice(0, keepFiles.length - MAX_SNAPSHOTS)
-      for (const s of drop) {
-        expired.add(s.file)
-        this._deleteSnapshotFile(s.file)
-      }
+    if (start === 0 && entries === this.snapshots) return
+    this._commitIndex(entries.slice(start))
+    for (const s of entries.slice(0, start)) {
+      if (s.type === 'file') this._deleteSnapshotFile(s.file)
     }
-    if (expired.size === 0) return
-    this.snapshots = this.snapshots.filter(s => s.type !== 'file' || !expired.has(s.file))
-    this._pruneEmptyGroups()
-    this._flushIndex()
-  }
-
-  _pruneEmptyGroups() {
-    const result = []
-    for (let i = 0; i < this.snapshots.length; i++) {
-      const s = this.snapshots[i]
-      if (s.type !== 'group_start') {
-        if (s.type === 'group_end' || s.type === 'file') result.push(s)
-        continue
-      }
-      let hasFile = false
-      let endIdx = -1
-      for (let j = i + 1; j < this.snapshots.length; j++) {
-        if (this.snapshots[j].type === 'group_end') { endIdx = j; break }
-        if (this.snapshots[j].type === 'file') hasFile = true
-      }
-      if (hasFile) result.push(s)
-      else i = endIdx >= 0 ? endIdx : i
-    }
-    const cleaned = []
-    let depth = 0
-    for (const s of result) {
-      if (s.type === 'group_start') { depth++; cleaned.push(s) }
-      else if (s.type === 'group_end') {
-        if (depth > 0) { depth--; cleaned.push(s) }
-      } else cleaned.push(s)
-    }
-    this.snapshots = cleaned
   }
 
   beginGroup() {
-    this.snapshots.push({ type: 'group_start', timestamp: Date.now() })
-    this._flushIndex()
+    this.groupDepth++
   }
 
-  /**
-   * @param {string} filePath 被修改的文件
-   * @param {string} content  修改前的内容（用于回滚）
-   * @param {string} [note]   本次改动的说明（来自工具的 backup_note），写进 git 提交信息
-   */
-  saveSnapshot(filePath, content, note = '') {
-    const absPath = resolve(filePath)
-    const safeName = absPath.replace(/[\/\\]/g, '_')
-    const snapFile = join(this.rootDir, `${Date.now()}_${safeName}`)
-    writeFileSync(snapFile, content, 'utf-8')
-    // git 检查点：仓库内编辑后自动提交，快照记录 commit hash 供 undo 精确回滚
-    let gitCommit = null
-    const gitRoot = this._detectGit()
-    if (gitRoot) {
-      // 提交信息优先用改动说明（相对路径 + note），回退到原来的 edit 文件名。
-      // 原来清一色 "edit _path_to_file"，git log 里完全看不出每次改了什么。
-      const relName = absPath.startsWith(gitRoot) ? absPath.slice(gitRoot.length).replace(/^[\/\\]/, '') : safeName.slice(-40)
-      const cleanNote = String(note || '').replace(/\s+/g, ' ').trim().slice(0, 100)
-      const summary = cleanNote ? `${relName} — ${cleanNote}` : `edit ${relName}`
-      try { gitCommit = autoCommit(gitRoot, summary) } catch {}
+  saveSnapshot(filePath, content, note = '', newContent) {
+    this.saveBatch([{ abs: filePath, oldContent: content, newContent }], note)
+  }
+
+  // null 表示此前文件不存在，区别于内容为空的已有文件。
+  saveBatch(changes, note = '', commit = null) {
+    if (this.indexError) throw this.indexError
+    const timestamp = Date.now()
+    const next = this.snapshots.slice()
+    const grouped = this.groupDepth > 0 || changes.length > 1
+    if (grouped) {
+      if (this.groupDepth && this.groupEnd && next.at(-1) === this.groupEnd) next.pop()
+      else next.push({ type: 'group_start', timestamp })
     }
-    this.snapshots.push({
-      type: 'file',
-      path: absPath,
-      file: snapFile,
-      timestamp: Date.now(),
-      gitCommit,  // 该快照对应的 git 提交 hash（无 git 时为 null）
-    })
-    const fileCount = this.snapshots.filter(s => s.type === 'file').length
-    if (fileCount > MAX_SNAPSHOTS) this._maybeCleanup(true)
-    else this._flushIndex()
+    const created = []
+    try {
+      for (const { abs, oldContent, newContent } of changes) {
+        const requestedPath = resolve(abs)
+        const adding = oldContent === null
+        const path = adding ? join(realpathSync(dirname(requestedPath)), basename(requestedPath)) : realpathSync(requestedPath)
+        const file = join(this.rootDir, `${timestamp}_${randomUUID()}`)
+        const entry = {
+          type: 'file', path, file, timestamp,
+          ...(adding ? { created: true } : { mode: statSync(path).mode & 0o7777 }),
+          ...(requestedPath !== path ? { requestedPath } : {}),
+          note: String(note || '').replace(/\s+/g, ' ').trim().slice(0, 100),
+        }
+        if (adding || (newContent != null && grouped && next.some(s => s.path === path && s.created))) {
+          entry.afterHash = createHash('sha256').update(newContent).digest('hex')
+        }
+        writeFileSync(file, oldContent ?? '', { encoding: 'utf-8', flag: 'wx' })
+        created.push(file)
+        next.push(entry)
+      }
+      if (grouped) next.push({ type: 'group_end', timestamp })
+      commit?.()
+      this._saveIndex(next)
+    } catch (e) {
+      for (const file of created) this._deleteSnapshotFile(file)
+      throw e
+    }
+    if (this.groupDepth) this.groupEnd = next.at(-1)
   }
 
   endGroup() {
-    let startIdx = -1
-    for (let i = this.snapshots.length - 1; i >= 0; i--) {
-      if (this.snapshots[i].type === 'group_end') break
-      if (this.snapshots[i].type === 'group_start') { startIdx = i; break }
-    }
-    if (startIdx < 0) return
-    const hasFile = this.snapshots.slice(startIdx + 1).some(s => s.type === 'file')
-    if (!hasFile) this.snapshots.splice(startIdx, 1)
-    else this.snapshots.push({ type: 'group_end', timestamp: Date.now() })
-    this._flushIndex()
+    if (this.groupDepth > 0 && --this.groupDepth === 0) this.groupEnd = null
   }
 
-  _findGroupStart(groupEndIdx) {
-    for (let i = groupEndIdx - 1; i >= 0; i--) {
-      if (this.snapshots[i].type === 'group_start') return i
+  _prepareRestore(entry, last = entry) {
+    const { path, requestedPath, created, mode } = entry
+    const snap = this._resolveSnapshotFile(entry.file)
+    if (!snap) throw new Error(`快照不存在：${entry.file}，未恢复文件`)
+    if (requestedPath && realpathSync(requestedPath) !== path) {
+      throw new Error(`符号链接目标已改变：${requestedPath}，未恢复文件`)
     }
-    return 0
+    const target = lstatSync(path, { throwIfNoEntry: false })
+    if ((target && !target.isFile()) || realpathSync(dirname(path)) !== dirname(path)) {
+      throw new Error(`快照目标已改变或为符号链接：${path}，未恢复文件`)
+    }
+    if (created) {
+      if (target && createHash('sha256').update(readFileSync(path)).digest('hex') !== last.afterHash) {
+        throw new Error(`新建文件已被修改，拒绝删除：${path}`)
+      }
+      return () => { if (target) unlinkSync(path) }
+    }
+    const content = readFileSync(snap)
+    return () => {
+      atomicWrite(path, content)
+      if (Number.isInteger(mode)) chmodSync(path, mode)
+    }
+  }
+
+  restoreSnapshot(snapshotPath) {
+    if (this.indexError) throw this.indexError
+    const entry = this.snapshots.find(s => s.type === 'file' && s.file === snapshotPath)
+    if (!entry) throw new Error(`快照不存在：${snapshotPath}`)
+    this._prepareRestore(entry)()
   }
 
   undo() {
-    let groupEndIdx = -1
-    for (let i = this.snapshots.length - 1; i >= 0; i--) {
-      if (this.snapshots[i].type === 'group_end') { groupEndIdx = i; break }
+    if (this.indexError) throw this.indexError
+    const last = this.snapshots.at(-1)
+    if (!last) return []
+    if (last === this.groupEnd) throw new Error('当前编辑组尚未结束，请稍后撤销')
+    let start = this.snapshots.length - 1
+    if (last.type === 'group_end') {
+      while (start > 0 && this.snapshots[start - 1].type === 'file') start--
+      if (this.snapshots[start - 1]?.type !== 'group_start') throw new Error('撤销组缺少起始记录，未恢复文件')
+      start--
     }
-    if (groupEndIdx >= 0) {
-      const startIdx = this._findGroupStart(groupEndIdx)
-      const files = this.snapshots.slice(startIdx + 1, groupEndIdx).filter(s => s.type === 'file')
-      const results = []
-      for (const f of files.slice().reverse()) {
-        const snap = this._resolveSnapshotFile(f.file)
-        if (snap) {
-          atomicWrite(f.path, readFileSync(snap, 'utf-8'), 'utf-8')
-          results.push(`回滚: ${f.path}`)
-          this._deleteSnapshotFile(snap)
-        }
-      }
-      this.snapshots.splice(startIdx, groupEndIdx - startIdx + 1)
-      this._flushIndex()
-      return results
+    const files = this.snapshots.slice(start).filter(s => s.type === 'file')
+    // 同一路径只需恢复组内第一次编辑前的内容，不能把中间版本再写回去。
+    const targets = new Map()
+    const lastByPath = new Map(files.map(s => [s.path, s]))
+    for (const s of files) {
+      if (!targets.has(s.path)) targets.set(s.path, this._prepareRestore(s, lastByPath.get(s.path)))
     }
-
-    for (let i = this.snapshots.length - 1; i >= 0; i--) {
-      const s = this.snapshots[i]
-      if (s.type !== 'file') continue
-      // git 模式：有 commit hash 且是 git 仓库 → 回滚到该 commit 的上一提交
-      if (s.gitCommit && this.gitRoot) {
-        const ok = resetToCommit(this.gitRoot, `${s.gitCommit}~1`)
-        this.snapshots.splice(i, 1)
-        this._flushIndex()
-        return ok ? [`已回滚 git 提交: ${s.path}`] : [`git 回滚失败，快照已移除: ${s.path}`]
-      }
-      // 文件快照模式
-      const snap = this._resolveSnapshotFile(s.file)
-      if (snap) {
-        atomicWrite(s.path, readFileSync(snap, 'utf-8'), 'utf-8')
-        this._deleteSnapshotFile(snap)
-        this.snapshots.splice(i, 1)
-        this._flushIndex()
-        return [`回滚: ${s.path}`]
-      }
-      this.snapshots.splice(i, 1)
-      this._flushIndex()
+    const results = []
+    for (const [path, restore] of [...targets].reverse()) {
+      restore()
+      results.push(`回滚: ${path}`)
     }
-    return []
+    this._commitIndex(this.snapshots.slice(0, start))
+    for (const s of files) this._deleteSnapshotFile(s.file)
+    return results
   }
 
   // 默认值跟着 MAX_SNAPSHOTS 走：留 50 的话存了 300 条也只能列出最近 50 条，
   // 等于上限提了但看不到。
   listSnapshots(maxCount = MAX_SNAPSHOTS) {
+    if (this.indexError) throw this.indexError
+    if (maxCount <= 0) return []
     const files = this.snapshots.filter(s => s.type === 'file')
     return files.slice(-maxCount).map(s => ({
       file: s.path,
       snapshotPath: s.file,
+      created: s.created === true,
       timestamp: new Date(s.timestamp).toLocaleString(),
+      note: s.note,
     }))
   }
 

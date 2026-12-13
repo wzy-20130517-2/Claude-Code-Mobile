@@ -1,6 +1,7 @@
 // @ts-nocheck
 // Claude Code Mobile - Agent v4（5次重试 + 修复terminated + aiport tool args）
 import { TraceStore, preview as tracePreview } from '../api/trace.mjs'
+import { isNativeMedia } from '../phone/media.mjs'
 import { resolveToolTimeout, describeTimeout } from '../infra/tool-timeout.mjs'
 import { describeFetchError, isTransportError } from '../infra/net-error.mjs'
 import { StreamArgsPreview, shouldPreviewArgs } from '../ui/stream-args.mjs'
@@ -302,16 +303,19 @@ export class Agent {
     this._activeTrace = trace
     this.lastTraceId = trace?.runId || null
     let traceStatus = 'completed'
+    // 原生媒体仅留在本次 run 的内存中，不进入 trace 或存档。
+    const media = Array.isArray(initialMessage) ? initialMessage.filter(isNativeMedia) : []
+    const input = media.length ? initialMessage.filter(b => !isNativeMedia(b)) : initialMessage
     trace?.emit('run_start', {
       kind: 'agent',
-      input: tracePreview(initialMessage, 800),
+      input: tracePreview(input, 800),
       max_turns: this.maxTurns,
       watch_mode: this.watchMode,
       message_count_before: this.messages.length,
       parent_run_id: this.traceParentRunId,
     })
     try {
-      const result = await this._run(initialMessage, options)
+      const result = await this._run(input, options, media)
       this.lastResult = result
       return result
     } catch (e) {
@@ -353,7 +357,7 @@ export class Agent {
     this.messages.push({ role: 'user', hidden: true, content })
   }
 
-  async _run(initialMessage, { signal, hidden = false, _autoContinue = false } = {}) {
+  async _run(initialMessage, { signal, hidden = false, _autoContinue = false } = {}, media = []) {
     this._pushMessage({ role: 'user', content: initialMessage, ...(hidden ? { hidden: true } : {}) })
     this.turnCount = 0
     // 指标按「一次 run」为单位重置 —— 状态条显示的是本次任务的耗时构成，
@@ -386,8 +390,8 @@ export class Agent {
       // 轮数接近上限（剩余 ≤10）且还没提醒过：注入系统提示，让模型**先自查是否空转**：
       //   没空转（有实质进展）→ 自己调 EnterDeepMode 续命，继续干，别草草收尾；
       //   空转（反复调同一个工具/同一处改了又改没推进）→ 如实收尾。
-      // 只提醒一次；deep/watch 模式下不提醒（上限本来就大/无限制）。
-      if (!this.watchMode && !this._turnLimitWarned) {
+      // 单次命令没有工具可用于续轮，不能把轮数提醒拼进输入。
+      if (this.tools.length && !this.watchMode && !this._turnLimitWarned) {
         const remaining = this.maxTurns - this.turnCount + 1
         if (remaining <= 10 && remaining > 0) {
           this._turnLimitWarned = true
@@ -475,22 +479,27 @@ export class Agent {
           throw new Error('Interrupted')
         }
         try {
-          if (this._wantStream() && this.api.createMessageStream) {
-            response = await this.streamAndCollect({ signal })
+          const request = this._prepareRequest(media)
+          if (this._wantStream() && request.api.createMessageStream) {
+            response = await this.streamAndCollect({ signal, request })
             this._lastUsedStream = true
             if (!response || !response.choices || !response.choices[0]) throw new Error('Empty response')
           } else {
             this._lastUsedStream = false
-            response = await this.api.createMessage({
+            response = await request.api.createMessage({
               system: this.systemPrompt,
-              // 与流式路径一致：裁剪历史旧图（只改副本，不动 this.messages）
-              messages: this._pruneOldImages(this.messages),
+              messages: request.messages,
               tools: this.tools.map(t => t.toSchema()),
               signal,
               // effortOverride 只在被显式指定时生效（子 Agent 由 Agent 工具
               // 的 effort 参数写入）。null 时 api 层沿用全局 /effort 设置。
               thinkingEffort: this.effortOverride || null,
             })
+          }
+          // 某些网关返回 HTTP 200 和固定的省略标记。结论只属于实际发图的端点。
+          if (/\[Image input omitted: selected model does not support vision\.?\]/i.test(response.choices?.[0]?.message?.content)
+              && request.messages.some(m => Array.isArray(m.content) && m.content.some(b => b?.type === 'image_url'))) {
+            request.api._visionDisabled = true
           }
           lastError = null
           this._traceEmit('api_response', {
@@ -513,15 +522,10 @@ export class Agent {
             retryable: classification.retry,
           })
           if (e.message === 'Interrupted') throw e
-          // 模型能力不支持（最常见：非 vision 模型收到历史里的图片 → 400 MODEL_CAPABILITY_NOT_SUPPORTED）。
-          // 自动剥离历史中的图片块后重试，对话不再因带图历史"死掉"，恢复不依赖压缩。
+          // ApiClient 已按端点标记不支持图片。重建请求，不改会话原图。
           if (e.isVisionCapabilityError && !visionStripped) {
             visionStripped = true
-            if (typeof this.api?.stripImagesFromHistory === 'function') {
-              this.messages = this.api.stripImagesFromHistory(this.messages)
-              this.messages.push({ role: 'user', hidden: true, content: '（系统提示：当前模型不支持图片，已把历史中的图片替换为 [图片已省略]，请直接继续回复用户最近的请求）' })
-              continue
-            }
+            continue
           }
           // 4xx 错误直接抛出（api.mjs 抛的是 Error('HTTP 400: ...')，无 statusCode 属性）。
           if (!this.shouldRetry(e)) {
@@ -896,17 +900,6 @@ export class Agent {
         if (this.undoStore) this.undoStore.endGroup()
       }
 
-      // 网关说过「图被丢了」→ 通知工具层，之后直接走 OCR
-      if (this._visionDropped) {
-        try {
-          const { markVisionUnavailable } = await import('../tools/tools-phone.mjs')
-          markVisionUnavailable()
-          const { markVisionUnavailable: markVision2 } = await import('../tools/tools-vision.mjs')
-          markVision2?.()
-        } catch {}
-        this._visionDropped = false
-      }
-
       // 先推 tool_result，再对 vision 结果追加多模态 user（图片走 image_url）
       const visionFollowups = []
       // ── 单条消息的 tool_result 聚合预算（对齐官方 2.1.303）──────────
@@ -929,6 +922,11 @@ export class Agent {
       // 入历史前裁一次，后面所有环节都省事。
       const budgeted = this._applyToolResultBudget(allResults)
       const cleaned = budgeted.map(r => {
+        if (r?._media) {
+          const { _media, ...rest } = r
+          media.push(_media)
+          return rest
+        }
         if (r && r._vision) {
           const { _vision, ...rest } = r
           const parts = []
@@ -947,20 +945,6 @@ export class Agent {
           }
           if (resizedNotes.length) {
             parts.push({ type: 'text', text: `<image_resize_notice>\n${resizedNotes.join('\n')}\n</image_resize_notice>` })
-          }
-          // ⚠️ 当前端点已知不支持图片时，**必须如实告诉模型**图没发出去。
-          //
-          // 否则工具文本还写着「手机屏幕截图（关注：xxx）」，模型以为图到了，
-          // 就会凭文件名/上下文编造画面内容 —— 比直接报错更糟，因为它是**看不出来**的错。
-          // （机制：api.mjs 遇到「image not supported」这类 400 后把该端点记进
-          //   _visionDisabledKeys，后续同类请求自动把图片块换成 [图片已省略]。）
-          if (this.api?._visionDisabled) {
-            parts.push({
-              type: 'text',
-              text: `<vision_unsupported>\n当前模型不支持读图，本次图片已被丢弃，你看不到画面内容。\n`
-                + `不要再猜测或编造图里的内容；需要看图请换一个支持视觉的模型（/config 切 Provider），`
-                + `或让用户直接用文字描述关键信息。\n</vision_unsupported>`,
-            })
           }
           if (parts.length) visionFollowups.push({ role: 'user', content: parts })
           return rest
@@ -995,7 +979,7 @@ export class Agent {
       })
       this._traceEmit('auto_continue', { turn: this.turnCount, count: this._autoContinues, max: MAX_AUTO_CONTINUE, max_turns: this.maxTurns })
       try { this.onAutoContinue?.(this._autoContinues, MAX_AUTO_CONTINUE) } catch {}
-      return this._run(this._buildAutoContinueSeed(), { signal, hidden: true, _autoContinue: true })
+      return this._run(this._buildAutoContinueSeed(), { signal, hidden: true, _autoContinue: true }, media)
     }
     // 【消息要自解释】这条错误会经终端 / QQ / 图片等各条链路原样展示 ——
     // 旧的英文代号（'Max turns exceeded'）既看不懂，也不说怎么继续。
@@ -1211,7 +1195,7 @@ export class Agent {
     const order = results
       .map((r, i) => ({ i, size: sizes[i] }))
       .filter(({ i, size }) => size > 0
-        && !(results[i] && results[i]._vision)
+        && !results[i]?._vision && !results[i]?._media
         && !(results[i] && results[i].is_error))
       .sort((a, b) => b.size - a.size)
 
@@ -1479,6 +1463,8 @@ export class Agent {
       const sessionId = this.sessionId
       const runP = tool.run(block.input, {
         signal: toolAbort.signal, cwd: this.cwd, workspacePath: this.cwd, sessionId,
+        visionUnavailable: (this.visionApi || this.api)._visionDisabled === true,
+        media: { video: this.api.video === true, audio: this.api.audio === true, protocol: this.api.protocol },
         notifyTask: text => this._receiveTaskNotification(sessionId, text),
         afterRun: arm => this._wakeupsAfterRun.push(arm),
         // 隔离围栏：只有设了这个，Tool.run() 才会校验「这次调用会不会跑到 worktree 外」。
@@ -1501,7 +1487,9 @@ export class Agent {
       if (abortP) abortP.catch(() => {})
       const promises = [runP, timeout]
       if (abortP) promises.push(abortP)
-      const result = await Promise.race(promises)
+      const output = await Promise.race(promises)
+      const mediaBlock = output?.__type === 'media' && isNativeMedia(output.block) ? output.block : null
+      const result = mediaBlock ? output.text : output
       // 【打断后等输家 settle】race 是"谁先回来用谁的"，输家（通常是还在跑的工具）
       // 不会自动停——它收到 toolAbort 信号后需要时间清理（kill 子进程、关流）。
       // 直接返回的话工具在后台继续跑（Bash 子进程没杀掉、Sleep 不停），
@@ -1541,6 +1529,7 @@ export class Agent {
           this.logger.warn?.(`[Hook] ${hookEvent} failed: ${hookError.message}`)
         }
       }
+      if (mediaBlock) return { type: 'tool_result', tool_use_id: block.id, content: result, _media: mediaBlock }
       // 识图工具：返回 {__type:'vision', text, images[]} → tool_result 文本 + 旁路多模态 user 消息
       if (result && typeof result === 'object' && result.__type === 'vision' && Array.isArray(result.images)) {
         const summary = `${result.text || '图片已加载'}\npath: ${result.path || ''}`
@@ -1582,125 +1571,22 @@ export class Agent {
     }
   }
 
-  /**
-   * 裁剪历史消息中的旧图片（只作用于发给 API 的副本，不改 this.messages）。
-   *
-   * 【为什么需要】主对话历史里每张图都是 base64 data URL（300KB 图 ≈ 400k 字符）。
-   * 聊得越久带图越多，单次请求体积和 token 都线性膨胀 —— 实测带 3 轮图的请求
-   * 能到 1.5MB+，每轮都重发一遍纯属浪费。
-   *
-   * 【策略】只保留**最近一条**带图消息（当前轮用户刚发的图必须原样发），
-   * 更早的 image_url 块替换成文本：
-   *   （图片已省略）本地路径：/sdcard/xxx.png —— 需要重看时用 ViewImage 读
-   * 路径信息优先从同消息的 web_attachment 块里取（Web 端上传的图带真实路径），
-   * 找不到就退化为纯占位文本（不编造路径）。
-   *
-   * 【为什么不动 this.messages】会话存档 / 撤回 / 重看都依赖原图块；
-   * 抹掉就真丢了。这里返回新数组 + 新消息对象（浅拷贝），原数据零改动。
-   */
-  _pruneOldImages(messages) {
-    if (!Array.isArray(messages) || messages.length === 0) return messages
-    // 找最后一条带图消息的下标
-    let lastImageIdx = -1
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i]
-      if (m && Array.isArray(m.content) && m.content.some(b => b && b.type === 'image_url')) {
-        lastImageIdx = i
-        break
-      }
+  _prepareRequest(media = []) {
+    // 只有本轮新图决定路由。原生音视频不能跟着图片流向备用识图 Provider。
+    const lastUser = this.messages.findLast(m => m?.role === 'user')
+    const hasImage = Array.isArray(lastUser?.content) && lastUser.content.some(b => b?.type === 'image_url')
+    const api = !media.length && hasImage && this.visionApi ? this.visionApi : this.api
+    const omitImages = api._visionDisabled || (!media.length && api === this.api && this.visionApi && this.visionApi !== api)
+    const history = omitImages && api.stripImagesFromHistory ? api.stripImagesFromHistory(this.messages) : this.messages
+    if (media.length) {
+      return { api: this.api, messages: [...history, { role: 'user', content: [...media] }] }
     }
-    // 没有图，或图就在最后一条（没什么可裁的）→ 原样返回
-    if (lastImageIdx < 0) return messages
-    let changed = false
-    const out = messages.map((m, i) => {
-      if (i >= lastImageIdx) return m          // 最近一条带图消息及其之后：不动
-      if (!m || !Array.isArray(m.content)) return m
-      if (!m.content.some(b => b && b.type === 'image_url')) return m
-      // 收集本消息里能拿到的图片路径（Web 端 web_attachment 带真实路径）
-      const paths = m.content
-        .filter(b => b && b.type === 'web_attachment' && b.file_type === 'image' && b.path)
-        .map(b => String(b.path))
-      let n = 0
-      const newContent = m.content.map(block => {
-        if (block && block.type === 'image_url') {
-          const p = paths[n] || null
-          n++
-          return {
-            type: 'text',
-            text: p
-              ? `（图片已省略）本地路径：${p}，需要重看时用 ViewImage 读该路径`
-              : '（图片已省略）',
-          }
-        }
-        return block
-      })
-      changed = true
-      return { ...m, content: newContent }
-    })
-    return changed ? out : messages
+    return { api, messages: history }
   }
 
-  /**
-   * 给 visionApi 的精简历史：GLM-4V 等识图模型窗口小，不能把整段历史（含多轮
-   * 累积的图片 data URL）都发过去。策略：
-   * - 保留最后一条带图消息（本轮图片）
-   * - 再保留其后/前的最近若干条纯文本消息做上下文
-   * - 其余历史消息里的图片块替换为 [图片已省略] 文本
-   */
-  _prepareVisionMessages(messages) {
-    const omit = (b) => b && b.type === 'image_url'
-      ? { type: 'text', text: '[图片已省略]' }
-      : b
-    // 找到最后一条带图消息的索引
-    let lastImageIdx = -1
-    for (let i = 0; i < messages.length; i++) {
-      const m = messages[i]
-      if (Array.isArray(m?.content) && m.content.some(b => b && b.type === 'image_url')) lastImageIdx = i
-    }
-    // 保留窗口：lastImageIdx 之前最近 4 条 + 之后全部
-    const KEEP_BEFORE = 4
-    const start = Math.max(0, lastImageIdx - KEEP_BEFORE)
-    return messages.slice(0, start).map(m => {
-      if (m && Array.isArray(m.content)) {
-        const newContent = m.content.map(omit)
-        return { ...m, content: newContent }
-      }
-      return m
-    }).concat(messages.slice(start))
-  }
-
-  async streamAndCollect({ signal } = {}) {
-    // 本轮消息含图片（vision）且配置了 visionApi → 用 visionApi 发（主 api 可能不支持视觉）。
-    // 只看【最后一条 user 消息】（本轮用户输入），不能扫整段历史 ——
-    // 历史里任何一张旧图都会让后续纯文本对话整体改道 visionApi，
-    // 而 visionApi 是「备用识图 Provider」独立实例（不跟随 /config 切换），
-    // 于是切了配置对话仍打在旧识图站上（曾出现「切了配置还报配置2的 429」）。
-    const lastUserIdx = (() => {
-      for (let i = this.messages.length - 1; i >= 0; i--) {
-        if (this.messages[i]?.role === 'user') return i
-      }
-      return -1
-    })()
-    const lastUser = lastUserIdx >= 0 ? this.messages[lastUserIdx] : null
-    const hasImage = !!(lastUser && Array.isArray(lastUser.content)
-      && lastUser.content.some(b => b && b.type === 'image_url'))
-    const apiForThis = (hasImage && this.visionApi) ? this.visionApi : this.api
-    // visionApi（如 GLM-4V）窗口小（16K），整段历史含多轮图片 data URL 必然 400 溢出。
-    // 只保留本轮带图消息 + 最近若干条文本消息，旧图替换为占位文本。
-    let messagesForApi = (hasImage && this.visionApi)
-      ? this._prepareVisionMessages(this.messages)
-      : this.messages
-    // 【历史旧图裁剪 · 2026-10-04】
-    // 主对话历史里每张图都是 base64 data URL（一张 300KB 图 ≈ 400k 字符），
-    // 越聊越重：多轮带图后单次请求能到几 MB，token 也哗哗烧。
-    // 策略：**只保留最近一条带图消息**（当前轮的图必须让模型看到），
-    // 更早的图替换为「（图片已省略）+ 本地路径」文本 ——
-    // 路径一直在磁盘上，模型需要重看时用 ViewImage 读即可。
-    // 注意：只改发给 API 的副本（messagesForApi），不动 this.messages 本体，
-    // 否则会话存档里的原图也会被抹掉（下次 resume 就真丢了）。
-    if (!(hasImage && this.visionApi)) {
-      messagesForApi = this._pruneOldImages(messagesForApi)
-    }
+  async streamAndCollect({ signal, request = this._prepareRequest([]) } = {}) {
+    const { api: apiForThis, messages: messagesForApi } = request
+    const usesResponses = apiForThis?.protocol === 'responses' || messagesForApi.some(m => Array.isArray(m?.content) && m.content.some(isNativeMedia))
     const streamController = new AbortController()
     const streamSignal = streamController.signal
     // 【提前执行工具的独立 signal · 2026-09-04 修 bug】
@@ -1890,13 +1776,6 @@ export class Agent {
           if (firstTextAfterReasoning && reasoning) { this.onText('\n'); firstTextAfterReasoning = false }
           this.onText(e.text); content += e.text
           if (typeof e.text === 'string') this._inflightChars += e.text.length
-          // 【识别「图片被网关丢弃」】不支持的模型不报错，而是在正文里塞一句
-          //   [Image input omitted: selected model does not support vision.]
-          // 返回 200 —— 从 HTTP 层完全看不出问题。这里嗅到就记下来，
-          // 之后 screenshot/ViewImage 直接走 OCR，不再白跑一轮。
-          if (typeof e.text === 'string' && /image input omitted|does not support vision/i.test(e.text)) {
-            this._visionDropped = true
-          }
         }
         else if (e.type === 'tool_call_delta') {
           // aiport/部分 Claude 网关：index 从 1 起、或偶发 undefined；首包 arguments 给 "{}" 再覆盖
@@ -2064,7 +1943,7 @@ export class Agent {
     //   很多网关只返回明文 summary 不带加密体 —— 只要拿到文本就值得回传，
     //   否则模型下一轮看不到自己的推理（实测「琥珀」被报成「回声」就这个原因）。
     //   强制要求 signature 会让这类网关下的思考**永远进不了历史**。
-    const isResponses = apiForThis?.protocol === 'responses'
+    const isResponses = usesResponses
     const finishedThinking = [...thinkingSlots.values()]
       .filter(s => s.thinking && s._closed && (isResponses || s.signature))
       .map(s => ({ type: 'thinking', thinking: s.thinking, signature: s.signature || '' }))
@@ -2089,7 +1968,7 @@ export class Agent {
       // Anthropic：thinking 块 + signature
       // Responses：reasoning 项 + encrypted_content（stateless 模式下客户端负责回传）
       // 两者的原始形态完全不同，不能混用。
-      if (apiForThis?.protocol === 'responses') {
+      if (usesResponses) {
         result.choices[0].message._reasoningItems = finishedThinking.map(s => {
           const item = {
             type: 'reasoning',
@@ -2492,17 +2371,20 @@ export class Agent {
    */
   _estimateHistoryTokens() {
     let chars = 0
+    let images = 0
     for (const msg of this.messages) {
       if (typeof msg?.content === 'string') chars += msg.content.length
       else if (Array.isArray(msg?.content)) {
         for (const part of msg.content) {
-          if (typeof part?.text === 'string') chars += part.text.length
+          if (part?.type === 'image_url') images++
+          else if (typeof part?.text === 'string') chars += part.text.length
         }
       }
     }
-    // system prompt 是请求的一部分 —— 只算历史会系统性低估
+    // system prompt 是请求的一部分 —— 只算历史会系统性低估。
+    // 图片按模型可见成本估算，不把 base64 字符数当普通文本重复计费。
     const sp = typeof this.systemPrompt === 'string' ? this.systemPrompt.length : 0
-    return Math.ceil((chars + sp) / 4)
+    return Math.ceil((chars + sp) / 4) + images * 1500
   }
   getTokenUsage() { return this.tokenUsage }
   setLastPromptTokens(tokens, approximate = false) {

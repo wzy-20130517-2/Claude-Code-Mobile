@@ -42,7 +42,6 @@ import { runRestartPreflight, formatRestartPreflightFailure } from '../infra/res
  *   onWorkspaceChanged   () => void  工作区变更后刷新系统提示词
  *   onProfileChanged     () => void  用户资料变更后刷新系统提示词
  *   isIncognito          () => boolean
- *   cwd                  () => string  预检的工作目录
  *   mcpPath              MCP 配置路径（Context7 用）
  */
 export function makeSystemConfigCommands(ctx) {
@@ -192,7 +191,7 @@ export function makeSystemConfigCommands(ctx) {
     // ── /check：重启预检 ─────────────────────────────────────────────
     async check(args) {
       if (ctx.isIncognito?.()) return 'Incognito 会话禁用 /check'
-      const result = await runRestartPreflight(ctx.cwd())
+      const result = await runRestartPreflight()
       return result.ok
         ? (result.cached
           ? `重启预检通过（未改动）：文件集与内容哈希自上次预检后无变化，直接放行（${result.skipped} 个 .mjs）`

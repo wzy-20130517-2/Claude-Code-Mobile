@@ -1,27 +1,11 @@
 // Claude Code Mobile - 搜索工具
 import { Tool } from './tools.mjs'
-import { lstatSync, readdirSync, statSync, readFileSync } from 'node:fs'
-import { resolve, join, sep, dirname } from 'node:path'
+import { lstatSync, readdirSync, readFileSync } from 'node:fs'
+import { resolve, join, sep, relative } from 'node:path'
 
-/**
- * 按 mtime 从新到旧排序（官方 Glob 的排序语义）。
- *
- * 【为什么要排序】官方 Glob 的 description 明确写「results are sorted by
- * modification time, most recently modified first」。这不是装饰 —— 排查
- * 「最近改了什么」时，未排序的结果里最新文件可能在第 300 条，等于没给。
- *
- * 【为什么 statSync 失败也不丢结果】排序是锦上添花，文件在遍历和排序之间
- * 被删掉是正常的（尤其 /tmp、构建产物）。取不到 mtime 就当 0（排最后），
- * 但**保留**这条结果 —— 宁可顺序不完美，也不能把文件从结果里抹掉。
- */
-function sortByMtimeDesc(paths) {
-  const withTime = paths.map((p, i) => {
-    let mtime = 0
-    try { mtime = statSync(p).mtimeMs } catch {}
-    return { p, mtime, i }
-  })
-  withTime.sort((a, b) => (b.mtime - a.mtime) || (a.i - b.i))  // 同 mtime 保持遍历顺序，结果稳定
-  return withTime.map(x => x.p)
+function globPath(root, full) {
+  const path = relative(root, full)
+  return sep === '/' ? path : path.replaceAll(sep, '/')
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -47,7 +31,7 @@ function sortByMtimeDesc(paths) {
 /** 最多扫描多少个文件系统条目（防止失控遍历） */
 const MAX_WALK_ENTRIES = 3000
 /**
- * 单次搜索最多收集多少条原始结果（分页前的硬兜底）。
+ * 单页最多保留的结果条数，不包含 offset 跳过的记录。
  *
  * 【为什么需要】head_limit=0 表示「不限制」，但真命中几万条时，
  * 全量收集会把手机内存和模型上下文一起撑爆 —— 那不叫「不限制」，
@@ -77,7 +61,7 @@ const yieldLoop = () => new Promise(r => setImmediate(r))
 /**
  * 受限异步遍历器：walk 目录树，但受控。
  * @param {string} root 起始目录（绝对路径）
- * @param {(fullPath: string, name: string, isDir: boolean) => boolean|void} visit
+ * @param {(fullPath: string, name: string, stat: import('node:fs').Stats) => boolean|void} visit
  *   返回 false 停止整个遍历。
  * @returns {Promise<{stopped: boolean, visited: number}>}
  */
@@ -106,7 +90,7 @@ async function walkBounded(root, visit) {
       const isDir = s.isDirectory()
       if (isDir && SKIP_DIR_NAMES.has(e)) continue
       visited++
-      const cont = visit(full, e, isDir)
+      const cont = visit(full, e, s)
       if (cont === false) return { stopped: true, visited }
       if (isDir) stack.push(full)
       // 定期让出事件循环
@@ -162,51 +146,44 @@ export class GlobTool extends Tool {
   }
   async execute(input, ctx = {}) {
     const root = resolve(ctx.cwd || process.cwd(), input.path || '.')
+    const pattern = globToRegExp(input.pattern)
     const results = []
-    const { stopped, visited } = await walkBounded(root, (full, name, isDir) => {
-      const relPath = full.slice(root.length + 1)
-      if (this._matchGlob(relPath, input.pattern)) results.push(full)
-      if (results.length >= 500) return false  // 够了，停
+    const { stopped } = await walkBounded(root, (full, name, stat) => {
+      if (pattern.test(globPath(root, full))) results.push({ full, mtime: stat.mtimeMs })
     })
-    if (stopped && visited >= MAX_WALK_ENTRIES) {
-      return results.length
-        ? sortByMtimeDesc(results).slice(0, 500).join('\n') + `\n... [已达 ${MAX_WALK_ENTRIES} 条目上限，结果截断] ...`
-        : `(扫描了 ${MAX_WALK_ENTRIES} 个条目仍未找到匹配，已截断。请缩小 path 范围。)`
-    }
-    return sortByMtimeDesc(results).slice(0, 500).join('\n') || '(no matches)'
+    results.sort((a, b) => b.mtime - a.mtime)
+    const rows = results.slice(0, 500).map(entry => entry.full)
+    if (results.length > 500) rows.push(`[已截断：扫描范围内匹配 ${results.length} 条，只显示最近修改的 500 条]`)
+    if (stopped) rows.push(`[已达 ${MAX_WALK_ENTRIES} 条目上限，扫描已截断。请缩小 path 范围。]`)
+    return rows.join('\n') || '(no matches)'
   }
+}
 
-  _matchGlob(path, pattern) {
-    let regex = ''
-    let i = 0
-    while (i < pattern.length) {
-      const c = pattern[i]
-      if (c === '*' && pattern[i + 1] === '*') {
-        regex += '.*'
-        i += 2
-        if (pattern[i] === '/') i++
-      } else if (c === '*') {
-        regex += '[^/]*'
-        i++
-      } else if (c === '?') {
-        regex += '[^/]'
-        i++
-      } else if ('\\^$.+()[]{}|'.includes(c)) {
-        regex += '\\' + c
-        i++
-      } else if (c === '/') {
-        regex += sep === '\\' ? '[\\\\/]' : '/'
-        i++
-      } else {
-        regex += c
-        i++
-      }
-    }
-    try {
-      const r = new RegExp('^' + regex + '$')
-      return r.test(path)
-    } catch { return false }
+// 指定单文件时直接搜索；目录扫描先过滤再读内容。visit 返回 false 时整棵树停止。
+export async function scanTextFiles(root, { glob, include, typeFilter }, visit) {
+  let stat
+  try { stat = lstatSync(root) } catch (e) { throw new Error(`无法访问搜索路径 ${root}：${e.message}`) }
+  if (stat.isFile()) {
+    visit(root, readFileSync(root, 'utf8'))
+    return { isFile: true, notices: [] }
   }
+  const pattern = glob ? globToRegExp(glob) : null
+  const matchPath = glob?.includes('/')
+  let skippedLarge = 0
+  let complete = true
+  const { stopped } = await walkBounded(root, (full, name, entry) => {
+    if (!entry.isFile() || (typeFilter && !typeFilter.test(name))) return
+    if ((pattern || include) && !pattern?.test(matchPath ? globPath(root, full) : name) && !include?.test(name)) return
+    if (entry.size > 5 * 1024 * 1024) { skippedLarge++; return }
+    let content
+    try { content = readFileSync(full, 'utf8') } catch { return }
+    complete = visit(full, content) !== false
+    return complete
+  })
+  const notices = []
+  if (stopped && complete) notices.push(`[已达 ${MAX_WALK_ENTRIES} 条目上限，扫描已截断。请缩小 path 范围。]`)
+  if (skippedLarge) notices.push(`[跳过了 ${skippedLarge} 个 >5MB 的大文件。请直接指定文件路径搜索。]`)
+  return { isFile: false, notices }
 }
 
 export class GrepTool extends Tool {
@@ -250,7 +227,7 @@ export class GrepTool extends Tool {
           head_limit: {
             type: 'number',
             description: '只返回前 N 条结果，等价 "| head -N"，三种 output_mode 都生效。'
-              + '不传时默认 250；传 0 表示不限制（慎用，结果集会撑爆上下文）。',
+              + '默认 250；传 0 取消默认限制，单页最多 5000 条，超出可用 offset 翻页。',
             default: 250,
           },
           offset: {
@@ -284,19 +261,10 @@ export class GrepTool extends Tool {
           && !['content', 'files_with_matches', 'count'].includes(input.output_mode)) {
           errors.push('output_mode 只能是 content / files_with_matches / count')
         }
-        // head_limit：0 是合法值（=不限制），负数/NaN 才报错。
-        // 官方语义 'Pass 0 for unlimited' —— 原来一刀切要求正数会把 0 判成错误。
-        if (input.head_limit !== undefined && input.head_limit !== null) {
-          const hl = Number(input.head_limit)
-          if (!Number.isFinite(hl) || hl < 0) {
-            errors.push('head_limit 必须是非负数（0 表示不限制，不传默认 250）')
-          }
-        }
-        if (input.offset !== undefined && input.offset !== null) {
-          const of = Number(input.offset)
-          if (!Number.isFinite(of) || of < 0) {
-            errors.push('offset 必须是非负数（默认 0）')
-          }
+        for (const key of ['head_limit', 'offset', 'context', '-A', '-B', '-C']) {
+          if (input[key] == null) continue
+          const n = Number(input[key])
+          if (!Number.isSafeInteger(n) || n < 0) errors.push(`${key} 必须是非负整数`)
         }
         return { valid: errors.length === 0, errors }
       },
@@ -312,11 +280,7 @@ export class GrepTool extends Tool {
     const flagStr = flags + (input.multiline ? 's' : '')
     let r
     try { r = new RegExp(input.pattern, flagStr) } catch (e) { return `Invalid regex: ${e.message}` }
-    // -o 需要带 g 标志才能拿到全部匹配片段；不带 g 只返回第一个。
-    let rGlobal = r
-    if (input['-o']) {
-      try { rGlobal = new RegExp(input.pattern, flagStr + 'g') } catch {}
-    }
+    const rGlobal = input.multiline || input['-o'] ? new RegExp(r, flagStr + 'g') : null
 
     // 上下文行数：官方 context 优先，其次 CCM 原有的 -B/-C/-A
     const ctxN = input.context !== undefined && input.context !== null ? Number(input.context) : null
@@ -329,184 +293,107 @@ export class GrepTool extends Tool {
     // 多行模式必须整文件匹配，逐行 search 没有意义 —— 走单独路径
     const wantMultiline = !!input.multiline
 
-    // ── 分页参数必须在采集前算好 ──────────────────────────────────
-    // 原来采集阶段硬编码「满 200 条就停」，比官方默认 head_limit(250) 还小，
-    // 于是无论传什么都拿不到 250 条 —— 默认值和「传 0 不限制」全被这个
-    // 隐形上限架空了。现在采集上限由 head_limit 推导。
-    // head_limit 三态（官方 claude.js 原文）：
-    //   不传   → 默认 250（'Defaults to 250 when unspecified'）
-    //   传 0   → 不限制（'Pass 0 for unlimited'）
-    //   传 N>0 → 只取 N 条
-    const offRaw = Number(input.offset)
-    const off = Number.isFinite(offRaw) && offRaw > 0 ? Math.floor(offRaw) : 0
-    const hasHeadLimit = input.head_limit !== undefined && input.head_limit !== null
-    const headRaw = hasHeadLimit ? Number(input.head_limit) : 250
-    const headLimit = headRaw > 0 ? Math.floor(headRaw) : 0
-    // 多采 1 条：用于判断「后面还有没有」，否则截断提示永远不出现。
-    // 上限 MAX_COLLECT_ROWS 是防卡死的兜底 —— head_limit=0 时若真的
-    // 命中几万条，全量收集会把手机内存和上下文一起撑爆。
-    const collectCap = headLimit > 0
-      ? Math.min(off + headLimit + 1, MAX_COLLECT_ROWS)
-      : MAX_COLLECT_ROWS
-
-    const matches = []
+    const off = Number(input.offset ?? 0)
+    const pageLimit = Math.min(Number(input.head_limit ?? 250) || MAX_COLLECT_ROWS, MAX_COLLECT_ROWS)
+    const page = []
+    let seen = 0
+    let more = false
+    // offset 不占本页的内存配额；多看到一条只能证明还有下一页，不能推断总数。
+    const emit = row => {
+      if (++seen <= off) return true
+      if (page.length >= pageLimit) {
+        more = true
+        return false
+      }
+      page.push(row)
+      return true
+    }
     // 文件过滤：glob（官方）与 include（CCM 旧）都能用，任一命中即通过
-    const nameFilters = []
-    if (input.glob) nameFilters.push(globToRegExp(input.glob))
-    if (input.include) { try { nameFilters.push(new RegExp(input.include)) } catch {} }
-    const typeFilter = input.type ? (TYPE_GLOBS[String(input.type).toLowerCase()] || null) : null
+    let include = null
+    if (input.include) {
+      try { include = new RegExp(input.include) } catch (e) { return `Invalid include regex: ${e.message}` }
+    }
+    const type = String(input.type || '').toLowerCase()
+    const typeFilter = Object.hasOwn(TYPE_GLOBS, type) ? TYPE_GLOBS[type] : null
 
-    // 目录遍历时跳过大文件（>5MB），但要在结果里告知 —— 不能静默吞掉
-    let skippedLarge = 0
-    // count 模式：每个文件一行 `路径:数量`
-    const counts = new Map()
-    // files_with_matches 模式：只收路径（去重靠 Set）
-    const fileHits = new Set()
-
-    const searchFile = (full, { skipLarge = false } = {}) => {
-      let content
-      try {
-        if (skipLarge) {
-          const st = lstatSync(full)
-          if (st.size > 5 * 1024 * 1024) { skippedLarge++; return }
-        }
-        content = readFileSync(full, 'utf-8')
-      } catch { return }
-
-      // ── 多行模式 ──────────────────────────────────────────────
-      // 整个文件当一个字符串匹配，行号由匹配位置换算。
+    const searchFile = (full, content) => {
       if (wantMultiline) {
-        let rm
-        try { rm = new RegExp(input.pattern, flagStr + 'g') } catch { return }
-        let m
-        let any = false
-        while ((m = rm.exec(content)) !== null) {
-          any = true
-          const lineNo = content.slice(0, m.index).split('\n').length
-          if (mode === 'files_with_matches') { fileHits.add(full); return }
-          if (mode === 'count') { counts.set(full, (counts.get(full) || 0) + 1) }
-          else matches.push(`${full}:${lineNo}:${m[0].replace(/\n/g, '\\n')}`)
-          if (m[0] === '') rm.lastIndex++   // 防空匹配死循环
-          if (matches.length >= collectCap) return
+        if (mode === 'files_with_matches') {
+          if (r.test(content)) emit(full)
+          return
         }
-        if (any && mode === 'count' && !counts.has(full)) counts.set(full, 1)
-        return
-      }
-
-      const lines = content.split('\n')
-
-      // ── 先判定「这个文件有没有命中」（三种模式共用）─────────────
-      if (mode === 'files_with_matches' || mode === 'count') {
-        let n = 0
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i].search(r) !== -1) n++
-        }
-        if (n === 0) return
-        if (mode === 'files_with_matches') { fileHits.add(full); return }
-        counts.set(full, n)
-        return
-      }
-
-      // ── content 模式 ──────────────────────────────────────────
-      // 上下文模式（-A/-B/-C/context）：先把命中行号收集起来，再统一展开区间，
-      // 相邻/重叠的区间合并，避免同一行被打印多遍。
-      if (before > 0 || after > 0) {
-        const hits = []
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i].search(r) !== -1) hits.push(i)
-          if (hits.length >= collectCap) break
-        }
-        if (!hits.length) return
-        const ranges = []
-        for (const h of hits) {
-          const s = Math.max(0, h - before)
-          const e = Math.min(lines.length - 1, h + after)
-          const last = ranges[ranges.length - 1]
-          if (last && s <= last.e + 1) last.e = Math.max(last.e, e)
-          else ranges.push({ s, e })
-        }
-        for (const { s, e } of ranges) {
-          for (let i = s; i <= e; i++) {
-            const mark = hits.includes(i) ? ':' : '-'
-            const ln = wantLineNo ? `${i + 1}${mark}` : ''
-            matches.push(wantLineNo ? `${full}:${ln}${lines[i]}` : `${full}:${lines[i]}`)
+        let count = 0
+        let lineNo = 1
+        let nextBreak = wantLineNo && mode === 'content' ? content.indexOf('\n') : -1
+        for (const m of content.matchAll(rGlobal)) {
+          if (mode === 'count') { count++; continue }
+          while (nextBreak !== -1 && nextBreak < m.index) {
+            lineNo++
+            nextBreak = content.indexOf('\n', nextBreak + 1)
           }
-          matches.push('--')   // 区间之间用 -- 分隔（rg 惯例）
+          const ln = wantLineNo ? `:${lineNo}` : ''
+          if (!emit(`${full}${ln}:${m[0].replace(/\r?\n/g, '\\n')}`)) return
         }
+        if (count) emit(`${full}:${count}`)
         return
       }
 
+      const lines = content.split(/\r?\n/)
+      if (lines.at(-1) === '') lines.pop()
+      if (mode === 'files_with_matches') {
+        if (lines.some(line => r.test(line))) emit(full)
+        return
+      }
+      if (mode === 'count') {
+        let count = 0
+        for (const line of lines) if (r.test(line)) count++
+        if (count) emit(`${full}:${count}`)
+        return
+      }
+
+      const withContext = before > 0 || after > 0
+      const prefix = i => wantLineNo ? `${full}:${i + 1}` : full
+      const emitContext = i => emit(`${prefix(i)}-${lines[i]}`)
+      // 下一条命中可能落在上一条的后文中，不能提前把它标成上下文。
+      let lastShown = -1
+      let afterEnd = -1
       for (let i = 0; i < lines.length; i++) {
-        if (onlyMatch) {
-          // -o：只输出匹配片段，一行里可能有多个
-          rGlobal.lastIndex = 0
-          let m
-          let any = false
-          while ((m = rGlobal.exec(lines[i])) !== null) {
-            any = true
-            const ln = wantLineNo ? `:${i + 1}` : ''
-            matches.push(`${full}${ln}:${m[0]}`)
-            if (m[0] === '') rGlobal.lastIndex++   // 防空匹配死循环
-            if (matches.length >= collectCap) return
+        const line = lines[i]
+        if (!r.test(line)) {
+          if (i > afterEnd) continue
+          if (!emitContext(i)) return
+        } else {
+          if (withContext) {
+            const start = Math.max(0, i - before)
+            if (seen && (lastShown < 0 || start > lastShown + 1) && !emit('--')) return
+            for (let j = Math.max(start, lastShown + 1); j < i; j++) {
+              if (!emitContext(j)) return
+            }
+            afterEnd = i + after
           }
-          if (any) continue
-        } else if (lines[i].search(r) !== -1) {
-          const ln = wantLineNo ? `:${i + 1}:` : ':'
-          matches.push(`${full}${ln}${lines[i]}`)
-          if (matches.length >= collectCap) return
+          if (onlyMatch) {
+            for (const m of line.matchAll(rGlobal)) {
+              if (!emit(`${prefix(i)}:${m[0]}`)) return
+            }
+          } else if (!emit(`${prefix(i)}:${line}`)) return
         }
+        lastShown = i
       }
     }
 
-    // ⚠️ path 可能指向**单个文件**而不是目录。
-    // 单文件搜索不跳过大文件（用户明确指定了目标），只截断输出。
-    let isFile = false
-    try { isFile = lstatSync(root).isFile() } catch { /* 路径不存在，下面 walk 会处理 */ }
-
-    if (isFile) {
-      searchFile(root, { skipLarge: false })
-    } else {
-      await walkBounded(root, (full, name, isDir) => {
-        if (isDir) return  // 目录由 walkBounded 自己决定是否深入
-        // 文件过滤：glob/include/type 任一指定就必须通过
-        if (nameFilters.length && !nameFilters.some(f => f.test(name))) return
-        if (typeFilter && !typeFilter.test(name)) return
-        searchFile(full, { skipLarge: true })
-        if (matches.length >= collectCap) return false
-      })
-    }
-
-    // ── 组装输出 ────────────────────────────────────────────────
-    // 先按模式取「未分页」的完整结果，再统一做 offset/head_limit，
-    // 这样分页语义在三种模式下一致（否则 count 模式无法分页）。
-    let rows
-    if (mode === 'files_with_matches') {
-      rows = [...fileHits]
-    } else if (mode === 'count') {
-      rows = [...counts.entries()].map(([f, n]) => `${f}:${n}`)
-    } else {
-      rows = matches
-    }
-
-    const total = rows.length
-    // off / headLimit 已在采集前算好（见上方分页参数段），这里直接复用。
-    let page = off > 0 ? rows.slice(off) : rows
-    if (headLimit > 0 && page.length > headLimit) page = page.slice(0, headLimit)
+    const { isFile, notices } = await scanTextFiles(root, { glob: input.glob, include, typeFilter }, (full, content) => {
+      searchFile(full, content)
+      return !more
+    })
 
     let result = page.join('\n') || '(no matches)'
-    // 截断必须显式告知 —— 否则模型会以为「就这么多」。
-    // 顺带点出「传 0 可取消限制」，否则模型不知道有这个开关，
-    // 只会反复调 offset 翻页（翻到第 5 页就把上下文烧光了）。
-    if (headLimit > 0 && total > off + page.length) {
-      result += `\n[已截断：显示第 ${off + 1}-${off + page.length} 条，共 ${total} 条。`
-        + `用 offset=${off + page.length} 看下一页；确实需要全部时传 head_limit=0 取消限制]`
+    if (more) {
+      result += `\n[已截断：显示第 ${off + 1}-${off + page.length} 条。用 offset=${off + page.length} 看下一页]`
     } else if (off > 0) {
-      result += `\n[已跳过前 ${off} 条，共 ${total} 条]`
+      result += `\n[已跳过前 ${Math.min(off, seen)} 条，扫描范围内共 ${seen} 条]`
     }
-    if (skippedLarge > 0) {
-      result += `\n[跳过了 ${skippedLarge} 个 >5MB 的大文件（目录遍历时为保响应速度）。如需搜索它们，请直接指定文件路径。]`
-    }
-    return result
+    if (type && !typeFilter && !isFile) notices.push(`[不支持 type=${input.type}，未按文件类型过滤]`)
+    return [result, ...notices].join('\n')
   }
 }
 
@@ -517,29 +404,21 @@ export class GrepTool extends Tool {
  *   *.{js,ts}    花括号展开
  * 其它高级语法（字符类、取反）按字面处理 —— 猜错比不支持更糟。
  *
- * 【顺序很关键】必须**先转义**所有正则元字符，再替换 glob 通配符。
- * 反过来做的话，自己生成的 `[^/]*` 会被后续的转义步骤打坏成 `[\^/]*`
- * （把 `^` 当字面量），结果是任何文件名都匹配不上，且不报错 —— 静默返回
- * 「no matches」，看起来像「文件里真的没有」，极难排查。
+ * 花括号内外共用一次转义，防止 test.js 里的点被转义两次。
  */
 function globToRegExp(glob) {
-  let s = String(glob).trim()
-  // ① 先把 glob 语法换成占位符，避免被下面的元字符转义打坏
-  s = s.replace(/\{([^}]*)\}/g, (_, inner) => '\u0000BRACE' + inner + '\u0000')
-  s = s.replace(/\*\*\//g, '\u0000SLASHSTAR\u0000')
-  s = s.replace(/\*\*/g, '\u0000STARSTAR\u0000')
-  s = s.replace(/\*/g, '\u0000STAR\u0000')
-  s = s.replace(/\?/g, '\u0000QMARK\u0000')
-  // ② 转义所有正则元字符（此时字符串里只剩字面量 + 占位符）
-  s = s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  // ③ 把占位符还原成对应的正则片段
-  s = s.replace(/\u0000BRACE([^\u0000]*)\u0000/g, (_, inner) =>
-    `(?:${inner.split(',').map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`)
-  s = s.replace(/\u0000SLASHSTAR\u0000/g, '(?:.*/)?')   // **/ → 任意层级（含零层）
-  s = s.replace(/\u0000STARSTAR\u0000/g, '.*')          // ** → 任意字符（含 /）
-  s = s.replace(/\u0000STAR\u0000/g, '[^/]*')           // *  → 不跨目录
-  s = s.replace(/\u0000QMARK\u0000/g, '[^/]')           // ?  → 单个非斜杠字符
-  try { return new RegExp(`^${s}$`) } catch { return /$^/ }   // 构造失败 → 永不匹配
+  const part = text => text.replace(/\*\*\/|\*\*|[.*+?^${}()|[\]\\]/g, token => {
+    if (token === '**/') return '(?:.*/)?'
+    if (token === '**') return '.*'
+    if (token === '*') return '[^/]*'
+    if (token === '?') return '[^/]'
+    return '\\' + token
+  })
+  const parts = String(glob).replace(/^\.\//, '').split(/(\{[^{}]*,[^{}]*\})/)
+  const source = parts.map((text, i) => i % 2
+    ? `(?:${text.slice(1, -1).split(',').map(part).join('|')})`
+    : part(text)).join('')
+  return new RegExp(`^${source}$`, 'su')
 }
 
 /**
@@ -579,8 +458,16 @@ const TYPE_GLOBS = {
   xml: /\.xml$/i,
 }
 
-// 关键词符号搜索：全词匹配（toLowerCase + split 空白 + filter），无倒排索引
-// 用法：query 关键词，可选 path 限定目录；返回 文件:行号:内容
+const codeTypes = [...new Set(Object.values(TYPE_GLOBS))]
+
+function keywordPattern(word) {
+  // JS 的 \b 不认识中文标识符、$ 和组合字符。
+  const left = /^[$\p{ID_Continue}]/u.test(word) ? '(?<![$\\p{ID_Continue}])' : ''
+  const right = /[$\p{ID_Continue}]$/u.test(word) ? '(?![$\\p{ID_Continue}])' : ''
+  const literal = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(left + literal + right, 'iu')
+}
+
 export class CodeSearchTool extends Tool {
   constructor() {
     super({
@@ -602,7 +489,7 @@ export class CodeSearchTool extends Tool {
       maxResultSizeChars: 100_000,
       validateInput: (input) => {
         const errors = []
-        if (!input.query) errors.push('query is required')
+        if (typeof input.query !== 'string' || !input.query.trim()) errors.push('query is required')
         return { valid: errors.length === 0, errors }
       },
     })
@@ -610,24 +497,25 @@ export class CodeSearchTool extends Tool {
 
   async execute(input, ctx = {}) {
     const root = resolve(ctx.cwd || process.cwd(), input.path || '.')
-    const query = String(input.query).toLowerCase().split(/\s+/).filter(Boolean)
+    const query = String(input.query ?? '').split(/\s+/).filter(Boolean).map(keywordPattern)
+    if (!query.length) return 'query is required'
     const limit = Math.max(1, Math.min(200, Number(input.limit) || 50))
     let fileFilter = null
-    if (input.include) { try { fileFilter = new RegExp(input.include) } catch {} }
+    if (input.include) {
+      try { fileFilter = new RegExp(input.include) } catch (e) { return `Invalid include regex: ${e.message}` }
+    }
 
     const results = []
-
-    /** 搜一个文件 */
-    const searchFile = (full, name) => {
-      if (fileFilter && !fileFilter.test(name)) return
-      if (!/\.(mjs|js|ts|jsx|tsx|py|json|md|css|html|sh)$/i.test(name)) return
+    let skippedLarge = 0
+    const searchFile = (full, name, stat) => {
+      if (fileFilter ? !fileFilter.test(name) : stat && !codeTypes.some(type => type.test(name))) return
+      if (stat && stat.size > 5 * 1024 * 1024) { skippedLarge++; return }
       let content; try { content = readFileSync(full, 'utf-8') } catch { return }
       const srcLines = content.split('\n')
       for (let i = 0; i < srcLines.length; i++) {
         if (results.length >= limit) return
         const line = srcLines[i]
-        const low = line.toLowerCase()
-        const hit = query.every(q => low.includes(q))
+        const hit = query.every(q => q.test(line))
         if (hit) {
           results.push(`${full}:${i + 1}:${line.trim().slice(0, 200)}`)
         }
@@ -640,11 +528,13 @@ export class CodeSearchTool extends Tool {
     if (isFile) {
       searchFile(root, root.split(sep).pop() || root)
     } else {
-      await walkBounded(root, (full, name, isDir) => {
-        if (isDir) return
-        searchFile(full, name)
+      const { stopped } = await walkBounded(root, (full, name, stat) => {
+        if (!stat.isFile()) return
+        searchFile(full, name, stat)
         if (results.length >= limit) return false
       })
+      if (stopped && results.length < limit) results.push(`[已达 ${MAX_WALK_ENTRIES} 条目上限，扫描已截断。请缩小 path 范围。]`)
+      if (skippedLarge) results.push(`[跳过了 ${skippedLarge} 个 >5MB 的大文件。请直接指定文件路径搜索。]`)
     }
 
     return results.join('\n') || '(no matches)'

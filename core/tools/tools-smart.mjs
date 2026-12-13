@@ -3,11 +3,13 @@
 // 设计原则：全部本地执行（不消耗 API）、复用 undo/trash/LSP 链路、失败不写盘
 
 import { Tool } from './tools.mjs'
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, renameSync, mkdirSync, unlinkSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, renameSync, mkdirSync, unlinkSync, chmodSync, realpathSync, lstatSync } from 'node:fs'
 import { resolve, join, dirname, basename, relative, sep } from 'node:path'
 import { execFile } from 'node:child_process'
+import { parsePatch, applyPatch } from 'diff'
 import { backupBeforeOverwrite, backupToTrash } from '../session/trash.mjs'
 import { atomicWrite } from '../infra/atomic.mjs'
+import { checkIsolation } from '../infra/isolation.mjs'
 import { buildRepoMap, scanRepo, rankTags } from './repo-map.mjs'
 import { lspManager } from './lsp.mjs'
 
@@ -17,20 +19,37 @@ import { lspManager } from './lsp.mjs'
 function safeResolve(base, target) {
   const root = resolve(base)
   const full = resolve(base, target)
-  if (full !== root && !full.startsWith(root + sep)) {
+  if (full === root || !full.startsWith(root.endsWith(sep) ? root : root + sep)) {
     throw new Error(`路径越界: ${target}（只能操作 ${root} 内的文件）`)
   }
   return full
 }
 
-function runCmd(command, args, { cwd, timeout = 60000 } = {}) {
+function runCmd(command, args, { cwd, timeout = 60000, signal } = {}) {
+  if (signal?.aborted) return Promise.reject(new Error('Interrupted'))
   return new Promise((resolvePromise, reject) => {
-    const child = execFile(command, args, {
+    const grouped = process.platform !== 'win32'
+    const android = process.platform === 'android'
+    const stop = () => {
+      if (grouped && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); return } catch {}
+      }
+      try { child.kill('SIGKILL') } catch {}
+    }
+    // Android 的 detached 不创建独立进程组，必须显式执行 setsid。
+    const child = execFile(android ? 'setsid' : command, android ? [command, ...args] : args, {
       cwd: cwd || process.cwd(),
       timeout,
+      detached: grouped && !android,
+      killSignal: 'SIGKILL',
       maxBuffer: 10 * 1024 * 1024,
       env: process.env,
     }, (err, stdout, stderr) => {
+      signal?.removeEventListener('abort', stop)
+      if (signal?.aborted) {
+        reject(new Error('Interrupted'))
+        return
+      }
       resolvePromise({
         ok: !err,
         code: err ? (err.code ?? 1) : 0,
@@ -39,9 +58,11 @@ function runCmd(command, args, { cwd, timeout = 60000 } = {}) {
         error: err ? err.message : null,
       })
     })
-    child.on('error', (e) => {
-      reject(new Error(`无法启动命令 ${command}: ${e.message}`))
-    })
+    child.once('exit', stop)
+    if (signal) {
+      signal.addEventListener('abort', stop, { once: true })
+      if (signal.aborted) stop()
+    }
   })
 }
 
@@ -75,122 +96,41 @@ export class ApplyPatchTool extends Tool {
     this.undoStore = undoStore
   }
 
-  // 解析单个文件的 patch 段：返回 { i, path, oldPath, newPath, hunks }
-  // startIdx 指向 'diff --git ...' 行；从下一行开始解析，读到下一个 'diff --git' 为止
-  _parseFilePatch(lines, startIdx) {
-    let i = startIdx + 1
-    let path = null
-    let oldPath = null
-    let newPath = null
-    const hunks = []
-    let curHunk = null
-    let inHunk = false
-
-    for (; i < lines.length; i++) {
-      const line = lines[i]
-      if (line.startsWith('diff --git ')) break
-      if (line.startsWith('--- ')) { oldPath = line.slice(4).trim(); continue }
-      if (line.startsWith('+++ ')) { newPath = line.slice(4).trim(); continue }
-      if (line.startsWith('@@ ')) {
-        if (curHunk) hunks.push(curHunk)
-        const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/)
-        curHunk = {
-          oldStart: m ? parseInt(m[1]) : 1,
-          oldCount: m && m[2] ? parseInt(m[2]) : 1,
-          newStart: m ? parseInt(m[3]) : 1,
-          newCount: m && m[4] ? parseInt(m[4]) : 1,
-          oldLines: [],
-          newLines: [],
-        }
-        inHunk = true
-        continue
-      }
-      if (inHunk) {
-        if (line.startsWith(' ')) { curHunk.oldLines.push(line.slice(1)); curHunk.newLines.push(line.slice(1)) }
-        else if (line.startsWith('-')) curHunk.oldLines.push(line.slice(1))
-        else if (line.startsWith('+')) curHunk.newLines.push(line.slice(1))
-        else if (line.startsWith('\\ No newline')) { /* 忽略 */ }
-        else { inHunk = false }
-        continue
-      }
-      // 非 hunk 行：跳过（如 index / new file mode / --- 等元信息）
-    }
-    if (curHunk) hunks.push(curHunk)
-
-    // 从 +++ 行解析路径（去掉 a/ b/ 前缀）
-    path = newPath || oldPath || null
-    if (path) path = path.replace(/^[ab]\//, '')
-
-    return { i, path, oldPath, newPath, hunks }
-  }
-
-  // 对单个文件应用 hunks；返回新内容
-  _applyHunks(oldContent, hunks) {
-    let lines = oldContent === '' ? [] : (oldContent ?? '').split('\n')
-    // 去掉末尾空行（文件以 \n 结尾时 split 多一个 ''）
-    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
-
-    // 从后往前应用 hunk，避免行号偏移
-    for (let h = hunks.length - 1; h >= 0; h--) {
-      const hunk = hunks[h]
-      const start = hunk.oldStart - 1  // 0-based
-      const oldLen = hunk.oldLines.length
-      // 验证旧内容匹配
-      for (let k = 0; k < oldLen; k++) {
-        const actual = lines[start + k]
-        const expected = hunk.oldLines[k]
-        if (actual !== expected) {
-          throw new Error(`hunk @-${hunk.oldStart} 上下文不匹配：第 ${start + k + 1} 行期望 "${expected.slice(0, 60)}"，实际 "${String(actual).slice(0, 60)}"`)
-        }
-      }
-      // 替换 oldLen 行为 newLines
-      const newLines = [...hunk.newLines]
-      lines.splice(start, oldLen, ...newLines)
-    }
-
-    return lines.join('\n') + '\n'
-  }
-
   async execute(input, ctx = {}) {
     const base = resolve(ctx.cwd || process.cwd(), input.base_path || '.')
-    const patchLines = input.patch.replace(/\r\n/g, '\n').split('\n')
-
-    // 先解析所有文件 patch（parse 阶段不写盘）
-    const files = []
-    let i = 0
-    while (i < patchLines.length) {
-      if (patchLines[i].startsWith('diff --git ')) {
-        const parsed = this._parseFilePatch(patchLines, i)
-        if (!parsed.path) throw new Error(`无法解析 patch 文件路径（${patchLines[i]}）`)
-        files.push(parsed)
-        i = parsed.i
-      } else i++
-    }
+    const files = parsePatch(input.patch, { strict: true })
     if (files.length === 0) throw new Error('patch 中未找到 diff --git 段，请提供完整 git diff 格式')
 
-    // 应用阶段：全部在内存中计算，任一失败则整体不写
     const applied = []
-    const writeList = []  // { abs, newContent }
+    const writeList = []
+    const targets = new Set()
     for (const fp of files) {
-      const abs = safeResolve(base, fp.path)
-      const existed = existsSync(abs)
+      if (!fp.isGit || !fp.oldFileName || !fp.newFileName) throw new Error('patch 必须包含完整的 git diff 文件头')
+      if (fp.isBinary || fp.isRename || (fp.oldMode && !fp.isDelete) || (fp.newMode && !fp.isCreate)) throw new Error('暂不支持二进制、重命名或权限变更 patch')
+      const creating = fp.isCreate || fp.oldFileName === '/dev/null'
+      const deleting = fp.isDelete || fp.newFileName === '/dev/null'
+      const path = (deleting ? fp.oldFileName : fp.newFileName).replace(/^[ab]\//, '')
+      const oldPath = creating ? path : fp.oldFileName.replace(/^[ab]\//, '')
+      if (oldPath !== path || !path || path === '/dev/null') throw new Error(`不支持重命名或无效路径：${oldPath} → ${path}`)
+      const abs = safeResolve(base, path)
+      let ancestor = abs
+      while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor)
+      const target = safeResolve(realpathSync(base), join(realpathSync(ancestor), relative(ancestor, abs)))
+      if (targets.has(target)) throw new Error(`同一个文件在 patch 中出现多次：${path}`)
+      targets.add(target)
+      const stat = lstatSync(abs, { throwIfNoEntry: false })
+      if (stat && !stat.isFile()) throw new Error(`补丁只能操作普通文件：${path}`)
+      if (creating && fp.newMode && !/^100[0-7]{3}$/.test(fp.newMode)) throw new Error(`不支持的新文件类型：${path}`)
+      const existed = !!stat
+      if (creating && existed) throw new Error(`新文件已存在：${path}`)
+      if (!creating && !existed) throw new Error(`待修改文件不存在：${path}`)
       const oldContent = existed ? readFileSync(abs, 'utf-8') : null
-
-      let newContent
-      if (!existed && fp.hunks.length === 0) {
-        // 新文件（diff --git a/x b/x 但没有 hunk？不正常）
-        throw new Error(`新文件 ${fp.path} 没有可写入内容`)
-      }
-      if (existed) {
-        newContent = this._applyHunks(oldContent, fp.hunks)
-      } else {
-        // 全新文件：hunks 全部是 + 行
-        let lines = []
-        for (const hunk of fp.hunks) lines.push(...hunk.newLines)
-        newContent = lines.join('\n') + '\n'
-      }
-      writeList.push({ abs, newContent, existed, oldContent, path: fp.path })
-      applied.push(`${existed ? '修改' : '新建'} ${fp.path}`)
+      if ((!fp.hunks.length && !creating && !deleting) || fp.hunks.some(h => !Number.isInteger(h.oldStart) || !Number.isInteger(h.newStart))) throw new Error(`补丁没有有效的 hunk：${path}`)
+      const newContent = applyPatch(oldContent ?? '', fp)
+      if (newContent === false || (deleting && newContent !== '')) throw new Error(`补丁上下文不匹配：${path}`)
+      const createMode = creating && fp.newMode ? parseInt(fp.newMode, 8) & 0o777 : undefined
+      writeList.push({ abs, newContent, existed, oldContent, path, deleting, createMode })
+      applied.push(`${deleting ? '删除' : existed ? '修改' : '新建'} ${path}`)
     }
 
     // 写盘阶段：两阶段提交（prepare → commit）
@@ -206,44 +146,54 @@ export class ApplyPatchTool extends Tool {
     const staged = []   // { abs, tmp, existed, oldContent }
     try {
       for (const w of writeList) {
-        const tmp = `${w.abs}.applypatch-${process.pid}-${Date.now().toString(36)}`
-        writeFileSync(tmp, w.newContent, 'utf-8')
-        staged.push({ abs: w.abs, tmp, existed: w.existed, oldContent: w.oldContent })
+        const tmp = w.deleting ? null : `${w.abs}.applypatch-${process.pid}-${Date.now().toString(36)}`
+        const mode = w.existed ? statSync(w.abs).mode : w.createMode
+        staged.push({ ...w, tmp, mode })
+        if (tmp) {
+          mkdirSync(dirname(w.abs), { recursive: true })
+          writeFileSync(tmp, w.newContent, { encoding: 'utf-8', mode })
+          if (mode !== undefined) chmodSync(tmp, mode)
+        }
       }
     } catch (e) {
       for (const s of staged) { try { unlinkSync(s.tmp) } catch {} }
       throw new Error(`ApplyPatch 准备阶段失败，未改动任何文件：${e.message}`)
     }
 
-    // 备份/快照放在 commit 之前、prepare 之后：此时已确认全部内容可写出，
-    // 不会为一个注定失败的 patch 污染回收站和 undo 历史。
-    for (const w of writeList) {
-      if (!w.existed) continue
-      backupBeforeOverwrite(w.abs, w.newContent, input.backup_note || '')
-      if (this.undoStore) this.undoStore.saveSnapshot(w.abs, w.oldContent, input.backup_note || '')
-    }
-
-    const written = []
     const committed = []
-    try {
+    const commit = () => {
       for (const s of staged) {
-        renameSync(s.tmp, s.abs)
+        if (s.deleting) unlinkSync(s.abs)
+        else renameSync(s.tmp, s.abs)
         committed.push(s)
-        written.push(s.abs)
       }
+    }
+    try {
+      for (const w of staged) {
+        if (!w.existed) continue
+        if (w.deleting) backupToTrash(w.abs, input.backup_note || '')
+        else backupBeforeOverwrite(w.abs, w.newContent, input.backup_note || '')
+      }
+      if (this.undoStore) this.undoStore.saveBatch(staged, input.backup_note, commit)
+      else commit()
     } catch (e) {
-      // 回滚已 rename 的：原有文件恢复旧内容，新建的删掉
+      if (!committed.length) throw new Error(`ApplyPatch 备份阶段失败或提交未开始，未改动任何文件：${e.message}`)
+      const failed = []
       for (const c of committed.reverse()) {
         try {
-          if (c.existed) writeFileSync(c.abs, c.oldContent, 'utf-8')
-          else unlinkSync(c.abs)
-        } catch {}
+          if (c.existed) {
+            atomicWrite(c.abs, c.oldContent)
+            chmodSync(c.abs, c.mode)
+          } else unlinkSync(c.abs)
+        } catch (err) { failed.push(`${c.path}：${err.message}`) }
       }
-      for (const s of staged) { try { unlinkSync(s.tmp) } catch {} }
-      throw new Error(`ApplyPatch 提交阶段失败，已回滚：${e.message}`)
+      const status = failed.length ? `以下文件未能恢复：${failed.join('；')}` : '已回滚'
+      throw new Error(`ApplyPatch 提交阶段失败：${e.message}；${status}`)
+    } finally {
+      for (const s of staged) { try { if (s.tmp) unlinkSync(s.tmp) } catch {} }
     }
 
-    return `ApplyPatch 完成：${applied.join('；')}\n已写 ${written.length} 个文件`
+    return `ApplyPatch 完成：${applied.join('；')}\n已写 ${committed.length} 个文件`
   }
 }
 
@@ -264,8 +214,8 @@ export class TestTool extends Tool {
           timeout: { type: 'number', description: '超时 ms（默认 60000）' },
         },
       },
-      isReadOnly: () => true,
-      isConcurrencySafe: () => true,
+      isReadOnly: () => false,
+      isConcurrencySafe: () => false,
       maxResultSizeChars: 8000,
     })
   }
@@ -278,29 +228,24 @@ export class TestTool extends Tool {
 
     let command, args = []
     if (input.command) {
-      const parts = input.command.split(/\s+/)
-      command = parts[0]
-      args = parts.slice(1)
-    } else if (input.script && pkg?.scripts?.[input.script]) {
-      const scriptCmd = pkg.scripts[input.script]
-      const parts = scriptCmd.split(/\s+/)
-      command = parts[0]
-      args = parts.slice(1)
-    } else if (input.script && pkg?.scripts?.[input.script] === undefined) {
+      command = process.env.PREFIX ? `${process.env.PREFIX}/bin/sh` : '/bin/sh'
+      args = ['-c', input.command]
+    } else if (input.script && !pkg?.scripts?.[input.script]) {
       return `package.json 中没有 script "${input.script}"。可用: ${Object.keys(pkg?.scripts || {}).join(', ') || '(无)'}`
-    } else if (pkg?.scripts?.test) {
-      const scriptCmd = pkg.scripts.test
-      const parts = scriptCmd.split(/\s+/)
-      command = parts[0]
-      args = parts.slice(1)
+    } else if (input.script || pkg?.scripts?.test) {
+      command = 'npm'
+      args = ['run', input.script || 'test']
     } else {
-      // 兜底：node --check 全部 mjs
-      command = process.execPath
-      args = ['--check']
-      return `未找到 test script，尝试对项目 .mjs 逐个 node --check...（或显式传 command/script）`
+      return '未找到 test script，请显式传 command 或 script。'
     }
 
-    const result = await runCmd(command, args, { cwd, timeout: input.timeout || 60000 })
+    if (ctx.isolation) {
+      const script = input.script || 'test'
+      const source = input.command || [pkg.scripts[`pre${script}`], pkg.scripts[script], pkg.scripts[`post${script}`]].filter(Boolean).join('\n')
+      const isolation = checkIsolation({ toolName: 'Bash', input: { command: source }, cwd, scope: ctx.isolation })
+      if (!isolation.ok) throw new Error(isolation.message)
+    }
+    const result = await runCmd(command, args, { cwd, timeout: input.timeout || 60000, signal: ctx.signal })
     const summary = [
       `Test 结果: ${result.ok ? '✅ 通过' : `❌ 失败 (exit ${result.code})`}`,
       `命令: ${command} ${args.join(' ')}`,
@@ -487,8 +432,9 @@ export class SafeRenameTool extends Tool {
       for (const e of entries) {
         if (e.startsWith('.') || e === 'node_modules' || e === '.git') continue
         const full = join(d, e)
-        let s; try { s = statSync(full) } catch { continue }
+        let s; try { s = lstatSync(full) } catch { continue }
         if (s.isDirectory()) { walk(full); continue }
+        if (!s.isFile()) continue
         if (!/\.(mjs|js|ts|jsx|tsx|py|json|md|html|css)$/i.test(e)) continue
         if (includeRe && !includeRe.test(e)) continue
         candidates.push(full)
@@ -531,7 +477,7 @@ export class SafeRenameTool extends Tool {
       const oldContent = readFileSync(r.file, 'utf-8')
       const newContent = oldContent.split(from).join(to)
       backupBeforeOverwrite(r.file, newContent, input.backup_note || '')
-      if (this.undoStore) this.undoStore.saveSnapshot(r.file, oldContent, input.backup_note || '')
+      if (this.undoStore) this.undoStore.saveSnapshot(r.file, oldContent, input.backup_note || '', newContent)
       atomicWrite(r.file, newContent)
       changed.push(r.rel)
     }

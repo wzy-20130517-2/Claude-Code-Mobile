@@ -1,7 +1,7 @@
 // Claude Code Mobile - 扩展命令
 // 新增命令：/context, /diff, /doctor, /stats, /memory, /branch, /rewind, /permissions
 import { execFileSync, execSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, unlinkSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { randomBytes } from 'node:crypto'
@@ -730,8 +730,9 @@ export function cmdBranch(sessionStore, sessionId, agent, todos, args) {
   return `已创建分支: ${branchName}\n  会话ID: ${newId}\n  从当前 ${data.messages.length} 条消息处分叉\n用 /resume ${newId} 切换到此分支`
 }
 
-// /rewind — 检查点恢复（增强版 undo）
-// 列出最近的可恢复点，或恢复到指定点
+// listSnapshots 截取末尾 N 条，列表和按编号取值必须共用同一个窗口。
+const REWIND_LIMIT = 50
+
 export function cmdRewind(multiUndo, agent, sessionStore, sessionId, args) {
   // `/rewind undo` —— 一步撤销最近一次改动（对齐官方 2.1.303 把 undo 列为 rewind 别名）
   //
@@ -745,31 +746,28 @@ export function cmdRewind(multiUndo, agent, sessionStore, sessionId, args) {
     const results = multiUndo.undo()
     return results.length > 0 ? results.join('\n') : '没有可撤销的操作'
   }
-  if (args[0] === 'list' || !args[0]) {
-    const snaps = multiUndo.listSnapshots(50)
+  const action = args[0] || 'list'
+  const number = args[1] ?? '1'
+  const n = /^[1-9]\d*$/.test(number) ? Number(number) : NaN
+  const validNumber = Number.isSafeInteger(n) && args.length <= 2
+  if (action === 'list') {
+    const snaps = multiUndo.listSnapshots(REWIND_LIMIT)
     if (snaps.length === 0) return '没有可恢复的检查点。\n修改文件后会自动创建快照。'
-    return '可恢复的检查点:\n' + snaps.map((s, i) => `  ${i + 1}. ${s.file} (${s.timestamp})`).join('\n')
+    return '可恢复的检查点:\n' + snaps.map((s, i) => `  ${i + 1}. ${s.file} (${s.timestamp})${s.created ? ' [新建，恢复将移除该文件]' : ''}`).join('\n')
   }
-  if (args[0] === 'file') {
-    // 恢复单个文件
-    const idx = parseInt(args[1]) - 1
-    const snaps = multiUndo.listSnapshots()
-    if (isNaN(idx) || idx < 0 || idx >= snaps.length) return '用法: /rewind file <序号>（用 /rewind list 查看）'
-    const snap = snaps[idx]
+  if (action === 'file' || action === 'diff') {
+    const snap = validNumber && args[1] != null && multiUndo.listSnapshots(REWIND_LIMIT)[n - 1]
+    if (!snap) return `用法: /rewind ${action} <序号>（用 /rewind list 查看）`
     if (!existsSync(snap.snapshotPath)) return `快照不存在: ${snap.snapshotPath}`
-    copyFileSync(snap.snapshotPath, snap.file)
-    return `已恢复 ${snap.file}`
-  }
-  if (args[0] === 'diff') {
-    // 查看某检查点与当前文件的差异（可视化回滚预览）
-    const idx = parseInt(args[1]) - 1
-    const snaps = multiUndo.listSnapshots()
-    if (isNaN(idx) || idx < 0 || idx >= snaps.length) return '用法: /rewind diff <序号>（用 /rewind list 查看序号）'
-    const snap = snaps[idx]
-    if (!existsSync(snap.snapshotPath)) return `快照不存在: ${snap.snapshotPath}`
+    if (action === 'file') {
+      multiUndo.restoreSnapshot(snap.snapshotPath)
+      return snap.created ? `已撤销新建 ${snap.file}` : `已恢复 ${snap.file}`
+    }
     const oldContent = readFileSync(snap.snapshotPath, 'utf-8')
     let curContent = ''
-    try { curContent = readFileSync(snap.file, 'utf-8') } catch {}
+    try { curContent = readFileSync(snap.file, 'utf-8') } catch (e) {
+      if (e.code !== 'ENOENT') return `无法读取当前文件 ${snap.file}：${e.message}`
+    }
     const oldLines = oldContent.split('\n')
     const curLines = curContent.split('\n')
     // 简单行级 diff（LCS 太复杂，用前缀/后缀匹配显示差异区域）
@@ -779,7 +777,7 @@ export function cmdRewind(multiUndo, agent, sessionStore, sessionId, args) {
     while (sameSuffix < Math.min(oldLines.length - samePrefix, curLines.length - samePrefix) &&
            oldLines[oldLines.length - 1 - sameSuffix] === curLines[curLines.length - 1 - sameSuffix]) sameSuffix++
     const out = []
-    out.push(`检查点 ${idx + 1}: ${snap.file} (${snap.timestamp})`)
+    out.push(`检查点 ${n}: ${snap.file} (${snap.timestamp})`)
     out.push(`  快照 ${oldLines.length} 行 / 当前 ${curLines.length} 行`)
     out.push('')
     const start = samePrefix
@@ -793,13 +791,12 @@ export function cmdRewind(multiUndo, agent, sessionStore, sessionId, args) {
         if (curL !== null) out.push(`+ ${curL}`)
       }
     }
-    out.push('')
-    out.push('要恢复执行: /rewind file <序号>')
-    return out.slice(0, 60).join('\n') + (out.length > 60 ? `\n... (共 ${out.length} 行)` : '')
+    const preview = out.slice(0, 60).join('\n') + (out.length > 60 ? `\n... (共 ${out.length} 行)` : '')
+    return `${preview}\n\n要恢复执行: /rewind file ${n}`
   }
   if (args[0] === 'msgs' || args[0] === 'messages') {
     // 回退到 N 条消息前
-    const n = parseInt(args[1]) || 1
+    if (!validNumber) return '用法: /rewind msgs <正整数>'
     const history = agent.getHistory()
     if (n >= history.length) return `只有 ${history.length} 条消息，不能回退 ${n} 条`
     const kept = history.slice(0, history.length - n)
@@ -1028,8 +1025,12 @@ export function syncActiveProvider(config, api, provider) {
   config.temperature = Number.isFinite(Number(provider.temperature)) ? Number(provider.temperature) : (config.temperature ?? 1)
   config.noTools = !!provider.noTools
   config.vision = provider.vision === true
+  config.video = provider.video === true
+  config.audio = provider.audio === true
 
   if (!api) return
+  api.video = config.video
+  api.audio = config.audio
   api.baseUrl = provider.url.replace(/\/$/, '')
   if (api.setKeys) api.setKeys(apiKeys, apiKey)
   else api.apiKey = apiKey
@@ -1175,7 +1176,7 @@ export function cmdConfig(args, config, api, saveConfig, onVisionConfig = null, 
       : `Provider ${id} (${provider.name}) 连接失败: ${result.error}`)
   }
   // /config 1 2 3 4  ...  切换到 provider
-  if (args[0] && config.providers[args[0]]) {
+  if (args.length === 1 && args[0] && !['audio', 'video'].includes(args[0]) && config.providers[args[0]]) {
     const oldId = config.current
     const oldProvider = config.providers[oldId]
     config.current = args[0]
@@ -1216,6 +1217,8 @@ export function cmdConfig(args, config, api, saveConfig, onVisionConfig = null, 
   URL: ${currentProvider.url}
   Model: ${currentProvider.model}
   Vision: ${currentProvider.vision === true ? '当前模型' : (config.providers?.[config.visionProviderId || '8'] ? `配置${config.visionProviderId || '8'}（兜底）` : '未配置兜底')}
+  Video: ${currentProvider.video === true ? '开启（按需读取片段）' : '关闭（抽帧）'}
+  Audio: ${currentProvider.audio === true ? '开启（原生音频）' : '关闭（拒绝音频）'}
   Thinking: ${thinkingState}
   Effective: ${api?.describeThinkingPolicy?.() || '(unknown)'}
   Stream: ${streamState}${keyLines}
@@ -1236,6 +1239,8 @@ Commands:
   /config provider rm|rename|list      删除/重命名/列出 Provider
   /config provider rename <旧ID> <新ID>  改 Provider 编号（不是显示名，显示名用 /name）
   /config vision on|off|set <id>  当前 Provider 是否本模型识图；set 指定兜底识图 Provider
+  /config video [on|off]  原生视频输入（默认关闭，改用抽帧）
+  /config audio [on|off]  原生音频输入（默认关闭，拒绝音频）
   /effort <档位|off|show|hide>  思考强度（none~max 从低到高）/ 关闭 / 显示开关
   /config stream on|off  流式输出开关
   /config [ID] test      测连通性（ID 省略 = 当前 Provider；带 ID 不切换配置）
@@ -1369,7 +1374,7 @@ Commands:
       config.providers = config.providers || {}
       // 单 key 时不写 apiKeys，避免「长度 1 的池」这种既不是单 key 也不是池的中间态
       // （和向导同一约定，见 core/api.mjs setKeys(keys, fallback)）
-      const prov = { name: fields.name, url: fields.url, model: fields.model, apiKey: keys[0] || '' }
+      const prov = { name: fields.name, url: fields.url, model: fields.model, apiKey: keys[0] || '', video: false, audio: false }
       if (fields.protocol) prov.protocol = fields.protocol
       if (keys.length > 1) prov.apiKeys = keys
       config.providers[id] = prov
@@ -1427,6 +1432,22 @@ Commands:
       ).join('\n')
     }
     return '用法: /config provider add（向导）| rm <ID> | rename <旧ID> <新ID> | list'
+  }
+  if (args[0] === 'video' || args[0] === 'audio') {
+    const [key, value] = args
+    const provider = config.providers[config.current]
+    const usage = `用法: /config ${key} on|off`
+    if (args.length > 2 || (value !== undefined && value !== 'on' && value !== 'off')) return usage
+    if (value !== undefined) {
+      provider[key] = value === 'on'
+      saveConfig(config, { mediaKey: key })
+      config[key] = provider[key]
+      if (api) api[key] = provider[key]
+    }
+    const label = key === 'video' ? '视频' : '音频'
+    const status = provider[key] === true ? (key === 'video' ? '开启（按需读取片段）' : '开启（原生音频）')
+      : key === 'video' ? '关闭（抽帧识图）' : '关闭（拒绝音频输入）'
+    return `当前 Provider (${config.current}) 原生${label}：${status}` + (value === undefined ? `\n${usage}` : '')
   }
   if (args[0] === 'vision') {
     const provider = config.providers?.[config.current]

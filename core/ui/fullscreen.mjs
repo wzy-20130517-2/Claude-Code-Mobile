@@ -9,6 +9,22 @@
 
 import stringWidth from 'string-width';
 import { VScreen, CharPool, StylePool, diffEach } from './vscreen.mjs';
+import { normCols, strWidth } from './width.mjs';
+
+export function formatUserMessageLines(text, cols = process.stdout.columns) {
+  const width = normCols(cols);
+  const prefixWidth = 3;
+  const background = '\x1b[48;2;55;55;55m';
+  const prompt = ' \x1b[38;2;80;80;80m❯\x1b[39m ';
+  const indent = ' '.repeat(prefixWidth);
+  const lines = String(text).replace(/\r\n?/g, '\n').split('\n')
+    .flatMap(line => wrapToWidth(line, Math.max(2, width - prefixWidth)));
+
+  return lines.map((line, index) => {
+    const pad = ' '.repeat(Math.max(0, width - prefixWidth - strWidth(line)));
+    return `${background}${index === 0 ? prompt : indent}${line}${pad}\x1b[0m`;
+  });
+}
 
 // body 保留的最大逻辑行数。超出后从头丢弃，避免长会话无限累积。
 // 2 万行按平均每行 80 字算约 1.6MB 文本，向上回溯量也足够。

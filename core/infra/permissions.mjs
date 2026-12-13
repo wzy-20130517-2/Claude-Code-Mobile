@@ -1,5 +1,6 @@
 // 工具审批 + 权限模式 + permissions.json 规则（真正接到 runtime）
 import { readFileSync, existsSync, statSync } from 'node:fs'
+import { resolve, join } from 'node:path'
 import { atomicWrite } from './atomic.mjs'
 import { resolveConfigPath } from './paths.mjs'
 import { classifyBashCommand } from '../permission/bash-readonly.mjs'
@@ -21,7 +22,7 @@ const PLAN_ALLOWED = new Set([
   'WebFetch', 'WebSearch', 'GitStatus', 'GitDiff', 'GitLog',
   'TodoWrite', 'ExitPlanMode', 'EnterPlanMode', 'EnterWatch', 'ExitWatch', 'Agent', 'Skill',
   'UserInputHistory', 'ViewImage', 'CommandExec', 'AskUserQuestion',
-  'Test', 'Diagnostics', 'RepoMap', 'Symbols', 'LSP',
+  'Diagnostics', 'RepoMap', 'Symbols', 'LSP',
 ])
 
 // 官方 2.1.303 的六种模式（chunk-0hk4q36w.js:2801-2808 的描述表）：
@@ -90,6 +91,19 @@ export class PermissionManager {
    * @returns {{ allowed: boolean, reason?: string, needAsk?: boolean }}
    */
   resolve(toolName, input = {}, tool = null, cwd = null) {
+    const shellTool = toolName === 'Bash' || toolName === 'Test'
+    let commandCwd = cwd || process.cwd()
+    let commands = [String(input.command || '')]
+    if (toolName === 'Test') {
+      commandCwd = resolve(commandCwd, input.cwd || '.')
+      if (!input.command) {
+        try {
+          const pkg = JSON.parse(readFileSync(join(commandCwd, 'package.json'), 'utf8'))
+          const script = input.script || 'test'
+          commands = [pkg.scripts?.[`pre${script}`], pkg.scripts?.[script], pkg.scripts?.[`post${script}`]].filter(x => typeof x === 'string' && x.trim())
+        } catch { commands = [] }
+      }
+    }
     // 0) plan 模式的 Bash 只读约束 **先于显式规则** —— 这是硬约束，不是偏好。
     //
     // 【2026-10-11 为什么提到规则前面】原来 plan 的 Bash 检查在规则之后，
@@ -100,11 +114,11 @@ export class PermissionManager {
     //
     // plan 的语义是「只看不改」，任何配置都不应该让它放行写操作 ——
     // 想跑写命令就该切出 plan（/permissions mode acceptEdits）。
-    if (this.mode === 'plan' && toolName === 'Bash') {
-      const cmd = String(input.command || '')
-      const r = classifyBashCommand(cmd)
-      if (!r.readonly) {
-        return { allowed: false, reason: `plan 模式仅允许只读命令（${r.reason || '无法确认'}）` }
+    if (this.mode === 'plan' && shellTool) {
+      if (!commands.length) return { allowed: false, reason: 'plan 模式无法确认待执行的命令' }
+      for (const command of commands) {
+        const r = classifyBashCommand(command)
+        if (!r.readonly) return { allowed: false, reason: `plan 模式仅允许只读命令（${r.reason || '无法确认'}）` }
       }
     }
 
@@ -131,10 +145,10 @@ export class PermissionManager {
     // 【为什么必须排在 rules.allow 之前】allow:["Bash"] 是很常见的配置
     // （用户不想每次跑命令都被拦），要是危险判定排在它后面就形同虚设 ——
     // plan 只读约束当初就是栽在这个顺序上（见第 0 步注释）。
-    if (toolName === 'Bash') {
-      const d = classifyBashDanger(String(input.command || ''), cwd)
-      if (d.dangerous) {
-        return { allowed: false, reason: `危险命令已拦截：${d.reason}` }
+    if (shellTool) {
+      for (const command of commands) {
+        const d = classifyBashDanger(command, commandCwd)
+        if (d.dangerous) return { allowed: false, reason: `危险命令已拦截：${d.reason}` }
       }
     }
 
@@ -148,7 +162,7 @@ export class PermissionManager {
     // 3) 模式
 
     if (this.mode === 'plan') {
-      if (PLAN_ALLOWED.has(toolName)) {
+      if (PLAN_ALLOWED.has(toolName) || toolName === 'Test') {
         // plan 下 Bash 的只读约束已在第 0 步处理（先于规则，防 allow 绕过）
         //
         // 【2026-10-20 补：工具自己声明的破坏性也要拦】
@@ -197,7 +211,7 @@ export class PermissionManager {
     // canAutoClassifierRun 这套分类器状态机（chunk-cfqs86z3.js:1057-1100）。
     // CCM 没有第二模型审查通道，硬加一个只会是「全放行」的假 auto，故不实现。
     if (this.mode === 'dontAsk') {
-      if (PLAN_ALLOWED.has(toolName)) return { allowed: true }
+      if (PLAN_ALLOWED.has(toolName) || (toolName === 'Test' && commands.length && commands.every(command => classifyBashCommand(command).readonly))) return { allowed: true }
       return {
         allowed: false,
         reason: `dontAsk 模式不提示也不自动批准: ${toolName}（需要 /permissions allow ${toolName}，或切到 /permissions mode acceptEdits）`,

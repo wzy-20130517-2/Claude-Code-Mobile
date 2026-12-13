@@ -27,6 +27,8 @@
 // 唯一的取舍：工具结果只显示首行（完整输出太长，实时对话里也是折叠显示）。
 
 import { renderMarkdown } from '../ui/markdown.mjs'
+import { formatUserMessageLines, wrapToWidth } from '../ui/fullscreen.mjs'
+import { normCols, strWidth, stripAnsi } from '../ui/width.mjs'
 
 /** 默认显示最近多少**轮**对话（一轮 = 用户问 + 助手答） */
 export const REPLAY_MAX_TURNS = 20
@@ -65,10 +67,22 @@ function clampLines(text, n = REPLAY_MAX_LINES) {
   return [...lines.slice(0, n), `…（还有 ${lines.length - n} 行）`]
 }
 
-/** 单行截断 */
-function clampLine(s, n = REPLAY_TOOL_RESULT_CHARS) {
-  const t = String(s ?? '').replace(/\s+$/, '')
-  return t.length > n ? t.slice(0, n) + '…' : t
+function clipPreview(text, cols) {
+  const plain = stripAnsi(text).replace(/\s+/g, ' ').trim()
+  if (strWidth(plain) <= cols) return plain
+  if (cols <= 1) return '…'
+  return wrapToWidth(plain, cols - 1)[0].trimEnd() + '…'
+}
+
+function appendIndented(out, lines, cols, C, prefix = '  ') {
+  const width = Math.max(2, cols - 2)
+  for (const line of lines) {
+    const rows = wrapToWidth(line, width)
+    rows.forEach((row, index) => {
+      out.push(row ? `${prefix}${row}${C.reset}` : '')
+      prefix = '  '
+    })
+  }
 }
 
 /** 从 content（字符串或块数组）里取纯文本 */
@@ -178,6 +192,7 @@ export function groupIntoTurns(messages) {
  */
 export function formatHistoryForReplay(messages, opts = {}) {
   const C = { ...DEFAULT_COLORS, ...(opts.C || {}) }
+  const cols = normCols(opts.cols ?? process.stdout.columns)
   const maxTurns = opts.maxTurns || opts.maxMessages || REPLAY_MAX_TURNS
   const out = []
 
@@ -189,7 +204,7 @@ export function formatHistoryForReplay(messages, opts = {}) {
 
   // 先把每一轮渲染成独立行块，再按总预算从**最旧**开始丢。
   // 这样超长会话不会刷爆屏幕，且保留的是用户最关心的最近内容。
-  const blocks = slice.map(t => renderTurn(t, C))
+  const blocks = slice.map(t => renderTurn(t, C, cols))
   let budget = REPLAY_TOTAL_LINE_BUDGET
   let keepFrom = blocks.length
   for (let i = blocks.length - 1; i >= 0; i--) {
@@ -201,7 +216,9 @@ export function formatHistoryForReplay(messages, opts = {}) {
   // 只提示一次折叠（轮数上限 + 长度预算取「丢得更多」的那个，别打两行）
   const totalDropped = omitted + keepFrom
   if (totalDropped > 0) {
-    out.push(`${C.dim}…（更早的 ${totalDropped} 轮未显示，AI 仍能看到）${C.reset}`)
+    for (const row of wrapToWidth(`…（省略了 ${totalDropped} 轮较早的对话）`, cols)) {
+      out.push(`${C.dim}${row}${C.reset}`)
+    }
     out.push('')
   }
   for (let i = keepFrom; i < blocks.length; i++) {
@@ -212,57 +229,35 @@ export function formatHistoryForReplay(messages, opts = {}) {
   // 放在历史**末尾**：往上翻是恢复的历史，往下就是新对话。
   // 有这条线，用户一眼能分清「哪些是以前的、从哪里开始是我新说的」——
   // 之前没有分界，历史和新对话糊在一起。
-  out.push(...recoveryDivider(C))
+  while (out.at(-1) === '') out.pop()
+  out.push(...sessionDivider(C, 'Session Recovery', { cols }))
 
   return out
 }
 
-/**
- * 会话分隔线：横线 + 居中标题 + 横线。
- * 用 cols 算宽度，窄屏也不会折行；cols 拿不到时退回固定宽度。
- *
- * 两个用途（2026-10-03 用户要求）：
- *   · `Session Recovery` —— 恢复历史之后，标出「从这里开始是新对话」
- *   · `New Session Start` —— 全新对话启动时，标出会话起点
- *
- * @param {object} C 配色
- * @param {string} title 标题文字
- * @param {boolean} leadingBlank 前面是否加空行（恢复历史用 true，新对话用 false）
- */
-export function sessionDivider(C, title, { leadingBlank = true } = {}) {
-  let cols = 60
-  try { cols = Math.max(24, Number(process.stdout.columns) || 60) } catch {}
-  const pad = 2   // 标题两侧各留一个空格
-  const side = Math.max(2, Math.floor((cols - title.length - pad * 2) / 2))
-  const line = `${C.dim}${'─'.repeat(side)}${C.reset} ${C.dim}${title}${C.reset} ${C.dim}${'─'.repeat(side)}${C.reset}`
-  return leadingBlank ? ['', line, ''] : [line, '']
-}
-
-/** 兼容旧调用名（历史末尾的 Session Recovery 线） */
-function recoveryDivider(C) {
-  return sessionDivider(C, 'Session Recovery', { leadingBlank: true })
+export function sessionDivider(C, title, { leadingBlank = true, cols = process.stdout.columns } = {}) {
+  const width = normCols(cols)
+  const side = '─'.repeat(Math.max(0, Math.floor((width - strWidth(title) - 2) / 2)))
+  const line = side ? `${side} ${title} ${side}` : clipPreview(title, width)
+  const styled = `${C.dim}${line}${C.reset}`
+  return leadingBlank ? ['', styled, ''] : [styled, '']
 }
 
 /**
  * 渲染一轮对话为行数组（用户消息 + 助手侧时间线）。
  * 抽出来是为了支持「按总行数预算裁掉最旧轮次」。
  */
-function renderTurn(t, C) {
+function renderTurn(t, C, cols) {
   const out = []
 
-  // ── 用户消息：❯ 前缀 ──
-  const userText = String(t.user || '').trim()
-  if (userText) {
-    const isSummary = /^\s*\[历史摘要\]/.test(userText)
-    if (isSummary) {
-      out.push(`${C.dim}● 历史摘要（/compact 产生）${C.reset}`)
-      for (const l of clampLines(userText.replace(/^\s*\[历史摘要\]\s*/, ''), 20)) {
-        out.push(`  ${l}`)
-      }
+  const userText = String(t.user || '').replace(/\r\n/g, '\n')
+  if (userText.trim()) {
+    if (/^\s*\[历史摘要\]/.test(userText)) {
+      out.push(`${C.dim}● 历史摘要（/compact）${C.reset}`)
+      const summary = userText.replace(/^\s*\[历史摘要\]\s*/, '')
+      appendIndented(out, clampLines(summary, 20), cols, C)
     } else {
-      clampLines(userText, REPLAY_MAX_LINES).forEach((l, i) => {
-        out.push(i === 0 ? `${C.dim}❯${C.reset} ${l}` : `  ${l}`)
-      })
+      out.push(...formatUserMessageLines(clampLines(userText).join('\n'), cols))
     }
     out.push('')
   }
@@ -289,25 +284,19 @@ function renderTurn(t, C) {
           ...rawLines.slice(-tail),
         ]
       }
-      for (const l of thinkLines) {
-        out.push(`${C.reasoning}  ${l}${C.reset}`)
-      }
+      appendIndented(out, thinkLines.map(line => `${C.reasoning}${line}`), cols, C)
       out.push('')
     } else if (p.kind === 'tool') {
-      // 同 index.mjs onToolUse 的工具行格式：`● Name (摘要)`。
-      //
-      // ⚠ 颜色用 dim，**不能**用成功绿：实测 472 个 tool_result 里只有 5 个带
-      // is_error 字段，历史里无法可靠判断成败 —— 全染绿是假装知道结果。
-      // 实时对话里工具行刚出现时也是 dim，结果到了才变色；历史没有那个时刻，
-      // 保持 dim 最诚实。
-      const sum = p.summary ? ` (${clampLine(p.summary, 120)})` : ''
-      out.push(`${C.dim}●${C.reset} ${C.bold}${p.name}${C.reset}${sum}`)
+      const name = clipPreview(String(p.name || 'Tool'), cols - 2)
+      const summaryWidth = cols - strWidth(name) - 5
+      const summary = p.summary && summaryWidth > 0 ? clipPreview(p.summary, summaryWidth) : ''
+      const detail = summary ? ` ${C.dim}(${summary})${C.reset}` : ''
+      out.push(`${C.dim}●${C.reset} ${C.bold}${name}${C.reset}${detail}`)
     } else if (p.kind === 'tool_result') {
-      // 同 index.mjs onToolResult：`  ⎿ 首行`（失败用红）
-      const rc = String(p.text || '')
-      const first = clampLine(rc.split('\n').find(l => l.trim()) || '(空)')
+      const first = p.text.split('\n').find(line => line.trim()) || '(空)'
+      const preview = clipPreview(first, Math.min(REPLAY_TOOL_RESULT_CHARS, cols - 4))
       const color = p.isError ? C.red : C.dim
-      out.push(`${C.dim}  ⎿${C.reset} ${color}${first}${C.reset}`)
+      out.push(`${C.dim}  ⎿${C.reset} ${color}${preview}${C.reset}`)
       out.push('')
     } else if (p.kind === 'text') {
       // 正文：markdown 渲染（同实时对话）
@@ -319,9 +308,8 @@ function renderTurn(t, C) {
       }
       const body = String(rendered || '').replace(/\n+$/, '')
       if (!body) continue
-      body.split('\n').forEach((l, i) => {
-        out.push(i === 0 ? `${C.dim}●${C.reset} ${l}` : `  ${l}`)
-      })
+      if (out.length && out.at(-1) !== '') out.push('')
+      appendIndented(out, body.split('\n'), cols, C, `${C.dim}●${C.reset} `)
       out.push('')
     }
   }

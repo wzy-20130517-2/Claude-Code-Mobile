@@ -45,8 +45,8 @@ export const DEFERRED_TOOLS = new Set([
   // GitHub 工具集：整个按需，没配 /github repo 时根本用不上
   'GitHubRepo', 'GitHubIssues', 'GitHubIssueView', 'GitHubPRs', 'GitHubPRComments',
   'GitHubComment', 'GitHubCreateIssue', 'GitHubFile',
-  // 生图 / 视频：明确的任务型工具，来活才用
-  'ImageGen', 'ViewVideo',
+  // 生图 / 音视频：明确的任务型工具，来活才用
+  'ImageGen', 'ViewVideo', 'ViewAudio',
   // Hashline 系列：精确锚点编辑，Read/Edit 覆盖绝大多数场景
   'HashlineRead', 'HashlineEdit', 'HashlineGrep',
   // 手机操作低频项：phone_snapshot / phone_click / phone_type / phone_app 是主力，不延迟；

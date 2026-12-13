@@ -3,7 +3,7 @@
 import { AgentStatusTool, AgentStopTool, AgentOutputTool, ListAgentsTool } from './core/tools/tools-agent-status.mjs'
 import { AgentMemoryTool } from './core/tools/tools-agent-memory.mjs'
 import { FullscreenSession } from './core/ui/fullscreen-adapter.mjs'
-import { wrapToWidth } from './core/ui/fullscreen.mjs'
+import { formatUserMessageLines } from './core/ui/fullscreen.mjs'
 import { runWizard, withNonInteractive, isNonInteractive } from './core/commands/wizard.mjs'
 import { buildCommandTable } from './core/commands/cmd-registry.mjs'
 // 【2026-10-05】命令目录（名 + 描述 + 参数提示）改从 catalog 取，
@@ -115,7 +115,8 @@ import { StreamMarkdownRenderer } from './core/ui/stream-md.mjs'
 import { backupBeforeOverwrite, maybeBackupRm, listTrash, restoreTrash, clearTrash } from './core/session/trash.mjs'
 import { extractImagePathsFromText, isImagePath, recentImages, findLatestImage, buildMultimodalUserContent } from './core/phone/image.mjs'
 import { extractAtRefs, buildAtContext } from './core/infra/at-refs.mjs'
-import { ViewImageTool, ViewVideoTool, ScreencapTool, setVisionApi } from './core/tools/tools-vision.mjs'
+import { ViewImageTool, ViewVideoTool, ViewAudioTool, ScreencapTool, setVisionApi, appendMediaFiles } from './core/tools/tools-vision.mjs'
+import { mediaPaths, mediaKind, AUDIO_DISABLED } from './core/phone/media.mjs'
 import { PHONE_TOOLS, phoneWasUsed, returnToTermux, setPhoneModePrompter } from './core/tools/tools-phone.mjs'
 import { TASK_TOOLS } from './core/tools/tools-tasks.mjs'
 import { listTasks, listTaskLists, resetTaskList, formatTasks, TASK_DEFAULT_LIST } from './core/agent/tasks.mjs'
@@ -440,6 +441,8 @@ function loadConfig() {
   if (!config.apiKey && config.apiKeys?.length) config.apiKey = config.apiKeys[0]
   config.model = currentProvider.model
   config.vision = currentProvider.vision === true
+  config.video = currentProvider.video === true
+  config.audio = currentProvider.audio === true
   config.protocol = currentProvider.protocol || 'openai'
   config.maxOutputTokens = Number.isFinite(Number(currentProvider.maxOutputTokens)) && Number(currentProvider.maxOutputTokens) > 0
     ? Math.floor(Number(currentProvider.maxOutputTokens))
@@ -479,7 +482,26 @@ const PROJECT_CONFIG_PATH = resolveConfigPath('config.json')
 // 注意：这是【白名单】序列化——不在下面列出的顶层字段会被静默丢弃。
 // 新增任何持久化配置项，必须同时加到这里，否则 saveConfig() 之后就没了（踩过：
 // fullscreen 加了 cfg.fullscreen=true 却没登记，重启读不到，以为是接线问题）。
-function saveConfig(config) {
+// CLI 和 Web 共用 providers。只合并这两个开关，不能把内存里的旧值覆盖回磁盘。
+function syncMediaFlags(config, disk, mediaKey) {
+  for (const [id, provider] of Object.entries(config.providers)) {
+    const saved = disk.providers?.[id]
+    if (!saved) continue
+    for (const key of ['video', 'audio']) {
+      if (id === config.current && key === mediaKey) continue
+      provider[key] = saved[key] === true
+    }
+  }
+}
+
+function refreshMediaFlags(config, api) {
+  syncMediaFlags(config, JSON.parse(readFileSync(PROJECT_CONFIG_PATH, 'utf8')))
+  const provider = config.providers[config.current]
+  config.video = api.video = provider.video === true
+  config.audio = api.audio = provider.audio === true
+}
+
+function saveConfig(config, { mediaKey } = {}) {
   // imageGen 由 core/tools-imagegen.mjs 独立直接写磁盘，不一定同步回主进程内存里的
   // config。若这里只用 config.imageGen，用户先 /imagegen key，再 /model，旧内存中的
   // undefined 会把刚写好的 imageGen 整块删掉。因此保存前重新从磁盘读取该字段。
@@ -496,6 +518,7 @@ function saveConfig(config) {
   }
   try {
     const disk = JSON.parse(readFileSync(PROJECT_CONFIG_PATH, 'utf-8'))
+    syncMediaFlags(config, disk, mediaKey)
     if (disk.imageGen !== undefined) diskImageGen = disk.imageGen
     if (disk.compactThresholdTokens !== undefined) diskCompact.compactThresholdTokens = disk.compactThresholdTokens
     if (disk.compactThresholdMessages !== undefined) diskCompact.compactThresholdMessages = disk.compactThresholdMessages
@@ -532,6 +555,7 @@ function saveConfig(config) {
     // Markdown 渲染样式（/markdown）。同样的白名单坑 ——
     // 不登记的话切完样式，下次任何 saveConfig 都会把它删掉，重启就回默认。
     markdownTheme: config.markdownTheme,
+    replayHistory: config.replayHistory,
     vision: config.vision,
     visionProviderId: config.visionProviderId,
     keyRotateEvery: config.keyRotateEvery,
@@ -696,9 +720,13 @@ async function main() {
     const prompt = args.slice(1).join(' ')
     if (!prompt) { process.stderr.write('错误: 需要提供命令\n'); process.exit(1) }
     const config = loadConfig()
-    const api = new ApiClient({ baseUrl: config.url, apiKey: config.apiKey, model: config.model, protocol: config.protocol || 'openai', thinkingConfig: config.thinking || null, temperature: config.temperature, maxOutputTokens: config.maxOutputTokens, noTools: config.noTools })
+    const api = new ApiClient({ baseUrl: config.url, apiKey: config.apiKey, model: config.model, protocol: config.protocol || 'openai', video: config.video, audio: config.audio, thinkingConfig: config.thinking || null, temperature: config.temperature, maxOutputTokens: config.maxOutputTokens, noTools: config.noTools })
     const agent = new Agent({ api, systemPrompt: SYSTEM_PROMPT, tools: [], maxTurns: 5 })
-    const result = await runNonInteractive(agent, prompt)
+    const files = mediaPaths(prompt).map(path => ({ path }))
+    let content
+    try { content = await appendMediaFiles(prompt, files, api) }
+    catch (e) { process.stderr.write(`${e.message}\n`); process.exit(1) }
+    const result = await runNonInteractive(agent, content)
     process.stdout.write(result + '\n')
     process.exit(0)
   }
@@ -853,6 +881,7 @@ async function main() {
   let api = new ApiClient({
     baseUrl: config.url, apiKey: config.apiKey, apiKeys: config.apiKeys,
     model: config.model, protocol: config.protocol || 'openai',
+    video: config.video, audio: config.audio,
     thinkingConfig: config.thinking || null, temperature: config.temperature,
     // 思考回传开关：provider.thinking 优先，fallback 全局（与 syncActiveProvider 同规则）。
     // 默认关（=== true 才回传）；要开必须显式设置。
@@ -1124,6 +1153,7 @@ async function main() {
   // 识图 / 截屏（Shizuku rish + vision）
   registry.register(new ViewImageTool())
   registry.register(new ViewVideoTool())
+  registry.register(new ViewAudioTool())
   for (const T of PHONE_TOOLS) registry.register(new T({ logger: moduleLogger }))
   registry.register(new ScreencapTool())
   registry.register(new ImageGenTool())
@@ -1190,7 +1220,7 @@ async function main() {
   // 早年这里是个独立的 compactLogger，跟 QQ 桥/automem 各写各的 ——
   // 结果有的加前缀有的不加，`[Compact] [Compact]` 就是这么来的。
   // compact.mjs 的消息自带 `[Compact] `，moduleLogger 不再加层。
-  const compactService = new CompactService({ api, logger: moduleLogger, policy:{ ...(config.compaction || {}), maxContextTokens:config.maxContextTokens || 1000000 } })
+  const compactService = new CompactService({ api, logger: moduleLogger, useStream: () => config.stream !== false, policy:{ ...(config.compaction || {}), maxContextTokens:config.maxContextTokens || 1000000 } })
 
   const initCronScheduler = () => {
     if (process.env.CLAUDE_CODE_DISABLE_CRON) return
@@ -1682,7 +1712,7 @@ async function main() {
     // 未列出的工具走 `|| row.name` 兜底显示工具名本身，不会空白
     Test: 'Testing', Diagnostics: 'Checking', RepoMap: 'Mapping',
     Symbols: 'Indexing', SafeRename: 'Renaming', ImageGen: 'Drawing',
-    ViewImage: 'Looking', ViewVideo: 'Watching', Screencap: 'Looking',
+    ViewImage: 'Looking', ViewVideo: 'Watching', ViewAudio: 'Listening', Screencap: 'Looking',
     GitStatus: 'Checking git', GitDiff: 'Diffing', GitLog: 'Reading log',
     GitAdd: 'Staging', GitCommit: 'Committing',
   }
@@ -3281,6 +3311,7 @@ async function main() {
     newSessionId: () => randomUUID().slice(0, 8),
     setSessionId: (id) => {
       sessionId = id
+      contextFiles.reset()
       agent.sessionId = id
       subAgentTool.sessionId = id
       syncSessionCacheKey()
@@ -3295,7 +3326,10 @@ async function main() {
         })
       } catch {}
     },
-    setTodos: (list) => { todos = list },
+    setTodos: (list) => {
+      todos = list
+      fsSession?.setTodos(list)
+    },
     setOmitClaudeMd: (on) => {
       omitClaudeMd = !!on
       // 【必须作废 base 段】buildSystemPrompt() 被包在 systemPromptSection('base')
@@ -4771,6 +4805,7 @@ ${prompt}`)
         // 但「看配置」的能力不能因此丢掉：/config list（或 show）走 cmdConfig 的
         // 详情表（当前 Provider 全字段 + key 池状态 + 可用列表 + 命令速查）。
         if (args[0] === 'list') args[0] = 'show'
+        refreshMediaFlags(config, api)
         if (!args.length) return await runProviderSelect()
         const _r = cmdConfig(args, config, api, saveConfig, (provider, activeApi) => {          setVisionConfig(provider, activeApi, config.providers?.[config.visionProviderId || '6'] || null)
           // 图片直注入 Agent 的实际 API 必须跟随 vision 路由：当前 Provider 关闭 vision 时，
@@ -5273,15 +5308,12 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
     try {
       return await _doRestartInner(reason)
     } finally {
-      // 不解锁：成功路径马上 execve 换新进程；预检失败保持锁定没必要
-      // （用户修完会自己再按），反而能拦住「修好前狂按」的连打。
-      // 若担心失败后锁死，可在此加 setTimeout 解锁。
-      // doRestart._busy = false
+      doRestart._busy = false
     }
   }
   let lastCtrlXAt = 0
   async function _doRestartInner(reason) {
-    const preflight = await runRestartPreflight(process.cwd())
+    const preflight = await runRestartPreflight()
     if (!preflight.ok) {
       emitRestart(`\n${C.red}${formatRestartPreflightFailure(preflight)}${C.reset}\n`)
       emitRestart(`${C.yellow}当前进程保持运行，请修复后再重启。${C.reset}\n`)
@@ -5433,7 +5465,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
         // list 排最前：它是最常用的「看配置」入口，也是 /config 无参改成
         // 选择列表之后唯一还能看详情的方式。之前这里只有 show 没有 list，
         // 于是敲「/config 」空格补全时压根看不到 list。
-        candidates: ['list','model','profile','provider','vision','stream','test','greeting','show','maxctx', ...Object.keys(config.providers || {}).sort((a,b)=>Number(a)-Number(b))],
+        candidates: ['list','model','profile','provider','vision','video','audio','stream','test','greeting','show','maxctx', ...Object.keys(config.providers || {}).sort((a,b)=>Number(a)-Number(b))],
         desc: {
           // 这一批描述已统一控在 48 列内（含“  名字 — ”前缀）。面板行不折行，
           // 超宽就是句尾被截，而句尾往往才是关键（“不能删当前使用中”之类）。
@@ -5442,6 +5474,8 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
           profile: '保存/载入整套配置（save|load|list）',
           provider: '增删/重命名（空格看子命令）',
           vision: '识图路由：on|off|set <备用id>',
+          video: '原生视频：on|off（关闭时抽帧）',
+          audio: '原生音频：on|off（关闭时拒绝）',
           stream: 'on|off：流式输出开关',
           test: '测真实连通性，可带 [ID]（省略=当前）',
           greeting: 'on|off：开场白开关',
@@ -5449,6 +5483,8 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
           maxctx: '设置上下文窗口上限',
         },
         nested: {
+          video: { candidates: ['on', 'off'], desc: { on: '直接发送视频', off: '抽帧识图' } },
+          audio: { candidates: ['on', 'off'], desc: { on: '直接发送音频', off: '拒绝音频输入' } },
           provider: {
             candidates: ['add', 'rm', 'rename', 'list'],
             desc: {
@@ -6772,6 +6808,10 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
     // 回显与历史仍用用户敲的原文（userInputDisplay）：/image 的语义是「发最新」，
     // 存成 @路径 会变成「发这张旧图」，语义漂移；而且「我没敲这个」会让人困惑。
     const userInputDisplay = input
+    if (input.startsWith('/')) {
+      const first = input.split(/\s+/, 1)[0]
+      if (mediaKind(first) && existsSync(first)) input = '@' + input
+    }
     if (/^\/image(\s|$)/.test(input) && !/^\/image\s+(list|ls)\b/.test(input)) {
       const argStr = input.slice('/image'.length).trim()
       const parsed = extractImagePathsFromText(argStr)
@@ -6821,68 +6861,9 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       return
     }
 
-    // 全屏模式：回显刚发送的内容。照官方 UserPromptMessage.tsx：
-    //   marginTop={1}                     → 上方空一行
-    //   backgroundColor=userMessageBackground → 暗色主题是 rgb(55,55,55) 深灰底
-    // 同时刷新输入框：rl.reset() 只清了 readline 的 buffer，屏幕那行要重画才消失。
+    // 回显用户输入的原文，保留 /image 等命令改写前的内容。
     if (fsSession && !opts.silent) {
-      // 官方结构（core 源码核实）：
-      //   UserPromptMessage.tsx:76   <Box backgroundColor="userMessageBackground">
-      //   HighlightedThinkingText:145 <Text>{<Text color="subtle">❯ </Text>}{正文}</Text>
-      // 也就是**背景块 + ❯ 前缀两者都有**，箭头用 subtle 色比正文暗。
-      // 暗色主题取值：userMessageBackground = rgb(55,55,55)、subtle = rgb(80,80,80)。
-      //
-      // ⚠ 我之前只看外层 Box 的 backgroundColor 就断言「官方没有箭头」，
-      //   漏了内层 HighlightedThinkingText —— 用户指出后复查才发现。
-      //   箭头色比背景只亮一点点（80 vs 55），所以视觉上很含蓄，容易看漏。
-      // 用 39（默认前景色）而不是 0（全部重置）来结束箭头的颜色：
-      // reset 会把背景一起清掉，中间那次「关背景→重开背景」在部分终端
-      // 会渲染出 1 列缝隙。39 只还原前景，背景块保持连续。
-      const USER_BG = '\x1b[48;2;55;55;55m'
-      const ARROW = '\x1b[38;2;80;80;80m'
-      const FG_DEFAULT = '\x1b[39m'
-      // 【多行消息：背景要覆盖整个矩形】
-      // 官方是 <Box flexDirection="column" backgroundColor=... paddingRight={1}>，
-      // Yoga 布局下背景覆盖整个 Box 矩形：宽度取【最长那行】，每行都有底。
-      // 原来整串只在开头写一次 USER_BG，换行后第二行就没有背景了
-      // （用户 2026-09-13 报：发两行就不对）。
-      //
-      // 【2026-09-19 修：背景要占满整行，不是只到文字结尾】
-      //
-      // 我原来在这里写「Box 是 shrink-to-fit（不铺满终端宽度）」—— **那是错的**。
-      // 复查官方 ink/styles.ts:568：`if (style.alignItems === 'stretch' || !style.alignItems)`
-      // → alignItems 缺省就是 stretch，而官方那个 Box 没设 width 也没设 alignItems，
-      // 所以它在 Yoga 里横向 **stretch 撑满父容器**，背景色自然占满整行。
-      //
-      // 用户报的就是这个：「官方的用户消息无论发多少背景色都是占满整行，
-      // 我们这里背景色只到字的结尾」。
-      //
-      // 现在改成宽度取整屏（cols），短行用空格补满 —— 视觉与官方一致。
-      // 回显用 userInputDisplay（用户敲的原文）而不是 input：/image 已被改写成
-      // @路径，显示原文才符合「我发的是什么」，也避免路径刷屏。
-      const rawRows = String(userInputDisplay).split('\n')
-      // 每行左边留 3 列：前导空格 + ❯ + 空格（续行用等宽空格，只有首行画箭头）
-      const HEAD_W = 3
-      const cols = Math.max(20, process.stdout.columns || 80)
-      const boxW = cols
-      // 超长行要按可用宽度切开自己折行 —— 交给渲染层折的话，
-      // 折出来的第二行没有背景色（渲染层只认我们喂进去的字符串里的 SGR）。
-      // 可用宽度 = 整屏 - 左边 3 列（HEAD_W）。末尾不留 paddingRight，
-      // 因为背景本来就铺到整屏边缘。
-      const avail = Math.max(10, cols - HEAD_W)
-      fsSession.writeLine('')                                    // marginTop=1
-      rawRows.forEach((row, i) => {
-        const head = i === 0 ? ` ${ARROW}❯${FG_DEFAULT} ` : '   '
-        const chunks = wrapToWidth(row, avail)
-        chunks.forEach((chunk, ci) => {
-          // 折行后的续行用等宽空格缩进，与首行对齐（官方换行也是这个效果）
-          const h = ci === 0 ? head : '   '
-          const used = HEAD_W + strWidth(chunk)
-          const pad = used < boxW ? ' '.repeat(boxW - used) : ''
-          fsSession.writeLine(`${USER_BG}${h}${chunk}${pad}${C.reset}`)
-        })
-      })
-      fsSession.writeLine('')                                    // 与回复隔开
+      fsSession.write('\n' + formatUserMessageLines(userInputDisplay).join('\n') + '\n\n')
       fsSession.flushRender()
     }
 
@@ -7190,6 +7171,9 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
       // slash recent 也走增量去重：原来每轮无条件注入最近 5 条，
       // 同一批命令会被反复塞进上下文（用户报的「一直注入重复命令且不更新」）
       const slashRecent = readSlashRecentIncremental(inputHistory, 5)
+      refreshMediaFlags(config, api)
+      const files = opts.systemInput ? [] : mediaPaths(userInputDisplay).map(path => ({ path }))
+      if (!api.audio && files.some(f => mediaKind(f.path) === 'audio')) throw new Error(AUDIO_DISABLED)
       let finalInput = input
       // 普通消息里若含图片路径 → 注入图片
       //
@@ -7242,7 +7226,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
         const extras = []
         // @ 文件引用：把 @path 的内容读进来
         try {
-          const { refs } = extractAtRefs(input)
+          const refs = extractAtRefs(input).refs.filter(ref => !mediaKind(ref))
           if (refs.length > 0) {
             const { block, loaded, missing } = buildAtContext(refs, process.cwd())
             if (block) extras.push(block)
@@ -7275,6 +7259,7 @@ vision on 时图片原图直入（模型直接看图）；off 时走视觉模型
           agent.addHiddenUser(promptResult.inject)
         }
       }
+      if (files.length) multimodalContent = await appendMediaFiles(multimodalContent || finalInput, files, api)
       // 切换 systemPrompt 和 maxTurns（支持 deep 模式 / 计划模式）
       agent.systemPrompt = getCurrentSystemPrompt()
       agent.maxTurns = deepMode.getMaxTurns()

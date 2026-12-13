@@ -334,6 +334,7 @@ export function makeSessionCommands(ctx) {
       // 新会话默认恢复加载 CLAUDE.md；/new nomemory 显式要求不加载。
       ctx.setOmitClaudeMd?.(omitClaudeMd)
       ctx.agent.clear()
+      restoreSessionContext(ctx.agent, { context: 0 })
       ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
       const fs = ctx.fsSession?.()
       try {
@@ -392,6 +393,8 @@ export function makeSessionCommands(ctx) {
       // 常规保存也照旧（/resume 兜底：即使回收站丢了，会话文件还在）
       try { ctx.saveSession() } catch { /* 存不下不拦清空 */ }
       ctx.agent.clear()
+      restoreSessionContext(ctx.agent, { context: 0 })
+      ctx.contextFiles?.reset?.()
       ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
       ctx.setTodos([])
       // 同时清掉屏上累积的正文（CLI 全屏）；Web 的 fsSession 是 null，会跳过
@@ -512,10 +515,6 @@ export function makeSessionCommands(ctx) {
         ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
         ctx.agent.setHistory(data.messages)
         restoreSessionContext(ctx.agent, data)
-        if (data.tokenUsage) {
-          const tu = ctx.agent.getTokenUsage?.()
-          if (tu) Object.assign(tu, data.tokenUsage)
-        }
         return `已恢复会话${data.title ? `: ${data.title}` : ''} (${data.messages.length} 条消息)`
           + (matchKind === 'prefix' ? `\n（按名称前缀「${query}」匹配到 ${targetId}）` : '')
           // 历史回放（对齐官方：恢复的上下文直接渲染上屏）。
@@ -548,10 +547,6 @@ export function makeSessionCommands(ctx) {
       ctx.agent.systemPrompt = ctx.getCurrentSystemPrompt?.() || ctx.agent.systemPrompt
       ctx.agent.setHistory(data.messages)
       restoreSessionContext(ctx.agent, data)
-      if (data.tokenUsage) {
-        const tu = ctx.agent.getTokenUsage?.()
-        if (tu) Object.assign(tu, data.tokenUsage)
-      }
       const n = Array.isArray(data.messages) ? data.messages.length : 0
       if (n === 0) return `已切回会话 ${targetId}（记录为空，可能被 /clear 过；找回内容用 /clear-restore）`
       return `已恢复会话${data.title ? `: ${data.title}` : ''} (${n} 条消息)${data.omitClaudeMd ? ' · nomemory（不加载 CLAUDE.md）' : ''}`

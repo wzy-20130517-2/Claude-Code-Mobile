@@ -27,7 +27,7 @@ import { execFileSync } from 'node:child_process'
 import { describeFetchError } from '../infra/net-error.mjs'
 
 // ── 常量 ────────────────────────────────────────────────
-export const REPO = 'wzy-20130517/Claude-Code-Mobile'
+export const REPO = 'wzy-20130517-2/Claude-Code-Mobile'
 const API_URL = `https://api.github.com/repos/${REPO}/releases/latest`
 const DEFAULT_MIRROR = 'https://gh-proxy.com'
 

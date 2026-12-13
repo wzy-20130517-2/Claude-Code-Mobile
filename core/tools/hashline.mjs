@@ -1,6 +1,6 @@
 // Claude Code Mobile - Hashline 锚点系统
 // 基于 Grok Build 的 hashline 设计：用行内容哈希做锚点，编辑时验证行未被改动
-// ContentOnly 方案：anchor = 行号:local（3个小写字母 FNV-1a 哈希）
+// ContentOnly 方案：anchor = 行号:local（5 个小写字母 FNV-1a 哈希）
 
 // FNV-1a 32-bit 常量
 const FNV_OFFSET = 0x811c9dc5 >>> 0  // 2166136261
@@ -65,14 +65,9 @@ function generateAnchors(lines) {
 
 // 解析 anchor 字符串 → { line, local } 或 null
 function parseAnchor(str) {
-  if (typeof str !== 'string') return null  // 上游可能传 undefined（如 edit.anchor 缺失）
-  const parts = str.split(':')
-  if (parts.length < 2) return null
-  const line = parseInt(parts[0], 10)
-  if (isNaN(line) || line === 0) return null
-  const local = parts[1]
-  if (!local || !/^[a-z]+$/.test(local)) return null
-  return { line, local }
+  const match = typeof str === 'string' && /^([1-9]\d*):([a-z]{5})$/.exec(str)
+  if (!match || !Number.isSafeInteger(Number(match[1]))) return null
+  return { line: Number(match[1]), local: match[2] }
 }
 
 // 验证 anchor 是否匹配当前行内容
@@ -104,16 +99,16 @@ function findShifted(anchor, lines, searchRadius = 15) {
   return { ambiguous: candidates }
 }
 
-// 格式化文件内容为 hashline 格式：每行 "行号:local→内容"
-function formatHashlineContent(content, offset, limit) {
-  const allLines = content.split('\n')
-  // 如果文件以 \n 结尾，split 会产生一个空末尾元素，去掉它
-  if (allLines.length > 1 && allLines[allLines.length - 1] === '') {
-    allLines.pop()
-  }
+function splitFileLines(content) {
+  const lines = content.split(/\r?\n/)
+  if (lines.at(-1) === '') lines.pop()
+  return lines
+}
 
-  const skip = Math.max(0, (offset || 1) - 1)  // 防 offset<=0 时 skip 变负导致越界访问 undefined
-  const take = limit || allLines.length
+function formatHashlineContent(content, offset = 1, limit) {
+  const allLines = splitFileLines(content)
+  const skip = offset - 1
+  const take = limit ?? allLines.length
 
   const lines = []
   for (let i = skip; i < Math.min(skip + take, allLines.length); i++) {
@@ -133,5 +128,6 @@ export {
   parseAnchor,
   validateAnchor,
   findShifted,
+  splitFileLines,
   formatHashlineContent,
 }

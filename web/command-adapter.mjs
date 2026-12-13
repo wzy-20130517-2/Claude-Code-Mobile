@@ -363,8 +363,11 @@ export function buildWebCtx(runtime, deps = {}) {
     // Web 侧没有 CLI 的 prompt cache 优化，给中性空策略。
     // 原来透传 undefined → /compact 一进来就 "is not a function"。
     getCachePolicy: deps.getCachePolicy ?? (() => ({ cacheAware: false })),
-    newCompactAbort: deps.newCompactAbort,
-    clearCompactAbort: deps.clearCompactAbort,
+    newCompactAbort: () => {
+      if (runtime.compactController) throw new Error('会话正在压缩')
+      return (runtime.compactController = new AbortController())
+    },
+    clearCompactAbort: () => { runtime.compactController = null },
 
     // ── 技能 ──
     get skillLoader() { return runtime.skillLoader },

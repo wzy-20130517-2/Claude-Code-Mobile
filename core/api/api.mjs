@@ -2,6 +2,7 @@
 // @ts-nocheck
 import { KeyPool, isKeyExhaustedError, maskKey } from './key-pool.mjs'
 import { normalizeProviderUrl } from './provider-url.mjs'
+import { assertNativeMedia, isNativeMedia, videoMetadata, readVideoSegment } from '../phone/media.mjs'
 import { describeFetchError, isTransportError, fetchErrorCode } from '../infra/net-error.mjs'
 // 超时分级：流式首字节 300s（非流式 600s）
 // 说明：自主任务在息屏挂机模式下，Android Doze 会让网络请求延迟到维护窗口（最长 9 分钟）。
@@ -71,7 +72,7 @@ const MICRO_PROTECTED_TOOLS = new Set([
   'CheckMessages', 'SendMessage', 'TeamStatus', 'TeamJoin', 'TeamCreate',
   'AgentOutput', 'AgentStatus', 'Agent', 'AgentMemory',
   'AskUserQuestion', 'TodoWrite', 'Memory', 'UserInputHistory',
-  'ImageGen', 'ViewImage', 'ViewVideo', 'Screencap',
+  'ImageGen', 'ViewImage', 'ViewVideo', 'ViewAudio', 'Screencap',
   'Skill', 'CommandExec',
 ])
 
@@ -129,6 +130,7 @@ function isContextOverflowText(value) {
 function isVisionCapabilityError(body, status) {
   if (status !== 400 && status !== 422) return false
   const text = String(body || '')
+  if (/\b(?:input_audio|input_video|video_url|audio|video)\b|音频|视频/i.test(text) && !/image|vision|图像|图片|视觉/i.test(text)) return false
   return /MODEL_CAPABILITY_NOT_SUPPORTED|capabilit.{0,20}(?:not\s+)?support/i.test(text)
     || /不(?:支持|具备).{0,10}(?:vision|图片|图像|视觉|多模态)|(?:vision|图片|图像|视觉|多模态).{0,10}不(?:支持|具备)/i.test(text)
     // 【英文直白写法】sharellm 实际返回 "This model does not support image"，
@@ -364,7 +366,7 @@ function stableToolList(tools) {
 
 export class ApiClient {
   // KeyPool 在文件头 import（见上方），这里只做标记用途说明
-  constructor({ baseUrl, apiKey, apiKeys = null, model, protocol = 'openai', fetch: customFetch, timeout = DEFAULT_TIMEOUT, maxRetries = 3, streamTimeout = DEFAULT_STREAM_TIMEOUT, thinkingConfig = null, temperature = 1, maxOutputTokens = null, noTools = false, onKeySwitch = null, onRetry = null, systemTopLevel = false, keyRotateEvery = 0, replayReasoning = false, promptCacheRetention = null, promptCacheEnabled = false }) {
+  constructor({ baseUrl, apiKey, apiKeys = null, model, protocol = 'openai', video = false, audio = false, fetch: customFetch, timeout = DEFAULT_TIMEOUT, maxRetries = 3, streamTimeout = DEFAULT_STREAM_TIMEOUT, thinkingConfig = null, temperature = 1, maxOutputTokens = null, noTools = false, onKeySwitch = null, onRetry = null, systemTopLevel = false, keyRotateEvery = 0, replayReasoning = false, promptCacheRetention = null, promptCacheEnabled = false }) {
     this.baseUrl = normalizeProviderUrl(baseUrl, protocol)
     // systemTopLevel: system 放顶层 body.system 而非 messages[0]
     // （sotamodel 网关对 messages[0] 大 system 间歇空流，顶层字段稳定）
@@ -379,6 +381,8 @@ export class ApiClient {
     this.noTools = !!noTools
     // protocol: 'openai' | 'anthropic'
     this.protocol = protocol
+    this.video = video === true
+    this.audio = audio === true
     this.fetch = customFetch || globalThis.fetch
     this.timeout = timeout
     this.streamTimeout = streamTimeout
@@ -472,6 +476,7 @@ export class ApiClient {
   resetIncrementalState() {
     this._lastResponseId = null
     this._lastInputInfo = null
+    this._lastBuiltFullInput = null
     this._incrementalTried = false
     // _incrementalDisabled 不重置：它是端点级结论（按 _endpointKey 存），
     // 跟会话无关；重置会导致每个新会话都白试一次。
@@ -516,15 +521,17 @@ export class ApiClient {
    *         子 Agent 是独立对话，复用主对话的 previous_response_id 会把两段不相干的
    *         历史在服务端接在一起（上下文串台）。
    */
-  clone({ model, baseUrl, protocol, temperature, maxOutputTokens, thinkingConfig, noTools, systemTopLevel } = {}) {
+  clone({ model, baseUrl, protocol, temperature, maxOutputTokens, thinkingConfig, noTools, systemTopLevel, maxRetries = this.maxRetries } = {}) {
     const next = new ApiClient({
       baseUrl: baseUrl ?? this.baseUrl,
       apiKey: this._fallbackKey,
       model: model ?? this.model,
       protocol: protocol ?? this.protocol,
+      video: (!baseUrl || baseUrl === this.baseUrl) && this.video,
+      audio: (!baseUrl || baseUrl === this.baseUrl) && this.audio,
       fetch: this.fetch,
       timeout: this.timeout,
-      maxRetries: this.maxRetries,
+      maxRetries,
       streamTimeout: this.streamTimeout,
       thinkingConfig: thinkingConfig !== undefined ? thinkingConfig : this.thinkingConfig,
       temperature: temperature !== undefined ? temperature : this.temperature,
@@ -785,8 +792,165 @@ export class ApiClient {
     return p.kind
   }
 
+  _hasNativeMedia(messages) {
+    return (messages || []).some(message => Array.isArray(message?.content) && message.content.some(isNativeMedia))
+  }
+
+  _mediaClient() {
+    if (this.protocol === 'anthropic') throw new Error('Anthropic Messages 不支持原生音视频输入。')
+    if (this.protocol === 'responses') this.resetIncrementalState()
+    const client = this.clone({ protocol: 'responses' })
+    client.onRetry = this.onRetry
+    return client
+  }
+
+  _mediaRequestBody(options) {
+    const body = this.buildRequestBody({ ...options, stream: options.stream !== false })
+    const videos = new Map()
+    for (const message of options.messages || []) {
+      for (const block of Array.isArray(message?.content) ? message.content : []) {
+        if (block?.type === 'input_video_reference') videos.set(block.video_id, block._path)
+      }
+    }
+    if (videos.size) {
+      body.tools = [...(body.tools || []), { type: 'video_read', execution: 'client' }]
+      body.parallel_tool_calls = false
+    }
+    return { body, videos }
+  }
+
+  async *_createMediaStream(options) {
+    const { body, videos } = this._mediaRequestBody(options)
+    const streaming = options.stream !== false
+    const metadata = new Map()
+    let usedBytes = 0
+    const usage = { prompt_tokens: 0, completion_tokens: 0 }
+    let cachedTokens = 0
+    let hasCache = false
+    for (;;) {
+      const response = await this.request(body, streaming, options.signal)
+      let completed = null
+      const events = []
+      const items = new Map()
+      const state = { reasoningItemId: null, reasoningIndex: null }
+      const processLine = line => {
+        const text = line.trim()
+        if (!text.startsWith('data:')) return []
+        const data = text.slice(5).trim()
+        if (!data || data === '[DONE]') return []
+        const event = JSON.parse(data)
+        if (event.type === 'response.output_item.done' && event.item) items.set(event.output_index, event.item)
+        if (event.type === 'response.completed' || event.type === 'response.incomplete' || event.type === 'response.failed') completed = event.response
+        if (event.type === 'error') throw new Error(event.error?.message || 'Responses stream error')
+        if (videos.size) events.push(line)
+        else return [...this.parseResponsesSSELine(line, state)].filter(item => !['done', 'usage', '_response_meta', '_output_index'].includes(item.type))
+        return []
+      }
+      if (streaming) {
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value?.byteLength) {
+              try { options.onStreamActivity?.(value.byteLength) } catch {}
+              yield { type: 'media_progress' }
+            }
+            buffer += decoder.decode(value, { stream: true })
+            const lines = buffer.split('\n')
+            buffer = lines.pop() || ''
+            for (const line of lines) for (const event of processLine(line)) yield event
+          }
+          buffer += decoder.decode()
+          if (buffer.trim()) for (const event of processLine(buffer)) yield event
+        } finally {
+          try { await reader.cancel() } catch {}
+          try { reader.releaseLock() } catch {}
+        }
+      } else {
+        completed = await response.json()
+        const error = extractInBodyError(completed)
+        if (error) throw new Error(error)
+      }
+      if (!completed) throw new Error('Responses 未返回完整结果。')
+      const responseError = extractInBodyError(completed)
+      if (responseError || completed.status === 'failed') throw new Error(responseError || completed.error?.message || 'Responses 请求失败。')
+      const output = completed.output?.length ? completed.output : [...items.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item)
+      const calls = output.filter(item => item?.type === 'video_metadata_call' || item?.type === 'video_read_call')
+      const u = completed.usage || {}
+      usage.prompt_tokens += u.input_tokens || 0
+      usage.completion_tokens += u.output_tokens || 0
+      if (typeof u.input_tokens_details?.cached_tokens === 'number') {
+        cachedTokens += u.input_tokens_details.cached_tokens
+        hasCache = true
+      }
+      if (hasCache) usage.prompt_tokens_details = { cached_tokens: cachedTokens }
+      if (!calls.length) {
+        const result = this.normalizeResponsesResponse({ ...completed, output })
+        result.usage = usage
+        if (!streaming) {
+          yield { type: 'media_result', result }
+          return
+        }
+        for (const line of events) {
+          for (const event of this.parseResponsesSSELine(line, state)) {
+            if (event.type === 'done' || event.type === 'usage' || event.type === '_response_meta' || event.type === '_output_index') continue
+            yield event
+          }
+        }
+        yield { type: 'done', reason: result.choices[0].finish_reason, usage }
+        return
+      }
+      if (completed.status !== 'completed') throw new Error('视频读取请求未完整结束。')
+      if (output.some(item => item?.type === 'function_call')) throw new Error('视频读取和普通工具调用不能在同一响应中混合。')
+      const references = new Set()
+      for (const call of calls) {
+        if (!videos.has(call.video_id) || call.file_id || !call.call_id || references.has(call.call_id) || (call.execution && call.execution !== 'client')) throw new Error('视频读取请求引用了未知文件或无效调用。')
+        references.add(call.call_id)
+        if (call.type === 'video_read_call' && call.status !== 'completed') throw new Error('视频片段读取请求未完成。')
+      }
+      body.input.push(...output.map(item => item.type === 'video_read_call' ? { ...item, execution: 'client' } : item))
+      for (const call of calls) {
+        const path = videos.get(call.video_id)
+        let result
+        try {
+          if (!metadata.has(call.video_id)) metadata.set(call.video_id, await videoMetadata(path, options.signal))
+          result = call.type === 'video_metadata_call'
+            ? metadata.get(call.video_id)
+            : await readVideoSegment(path, metadata.get(call.video_id), call, options.signal, 50 * 1024 * 1024 - usedBytes)
+        } catch (error) {
+          if (options.signal?.aborted) throw error
+          result = 'Video metadata could not be decoded.'
+        }
+        if (call.type === 'video_metadata_call') {
+          body.input.push({ type: 'video_metadata_call_output', execution: 'client', call_id: call.call_id, output: result })
+        } else {
+          if (typeof result !== 'string') {
+            const size = (result.frames || []).reduce((n, frame) => n + frame.image_url.length, 0) + (result.audio?.audio_url?.length || 0)
+            if (usedBytes + size > 50 * 1024 * 1024) result = 'The requested media exceeds the inline limit. Try a shorter interval or smaller frames.'
+            else usedBytes += size
+          }
+          body.input.push({ type: 'video_read_call_output', execution: 'client', call_id: call.call_id, status: 'completed', output: result })
+        }
+        yield { type: 'media_progress' }
+      }
+    }
+  }
+
+  async _createMediaMessage(options) {
+    for await (const event of this._createMediaStream({ ...options, stream: false })) {
+      if (event.type === 'media_result') return event.result
+    }
+    throw new Error('Responses 未返回媒体分析结果。')
+  }
+
   async createMessage({ system, messages, tools, maxTokens = DEFAULT_MAX_OUTPUT_TOKENS, temperature = this.temperature, signal = null, abortSignal = null, thinkingEffort = null }) {
     if (!signal && abortSignal) signal = abortSignal
+    if (this._hasNativeMedia(messages)) {
+      return this._mediaClient()._createMediaMessage({ system, messages, tools, maxTokens, temperature, signal, thinkingEffort })
+    }
     let body = this.buildRequestBody({ system, messages, tools, maxTokens, temperature, stream: false, thinkingEffort })
     // NewAPI 这类网关的额度不足可能返回 HTTP 200，错误藏在包体里（code=pre_consume_token_quota_failed）。
     // 只看 response.ok 会把它当成功，导致 key 池永远不触发轮换 → 这里做一次包体级检查。
@@ -887,7 +1051,11 @@ export class ApiClient {
     return out
   }
 
-  async *createMessageStream({ system, messages, tools, maxTokens = DEFAULT_MAX_OUTPUT_TOKENS, temperature = this.temperature, signal = null, thinkingEffort = null }) {
+  async *createMessageStream({ system, messages, tools, maxTokens = DEFAULT_MAX_OUTPUT_TOKENS, temperature = this.temperature, signal = null, thinkingEffort = null, onStreamActivity = null }) {
+    if (this._hasNativeMedia(messages)) {
+      yield* this._mediaClient()._createMediaStream({ system, messages, tools, maxTokens, temperature, signal, thinkingEffort, onStreamActivity })
+      return
+    }
     let body = this.buildRequestBody({ system, messages, tools, maxTokens, temperature, stream: true, thinkingEffort })
     // 流式请求用更短的首字节超时（streamTimeout），收到响应后由 agent.mjs 的 stream watchdog 继续看护
     let response
@@ -910,13 +1078,14 @@ export class ApiClient {
     }
     // 流式记账：id 和 output 项数都在事件里，边解析边攒，
     // 流结束（正常或中断）时落账 —— 只有拿到 id 才算数。
-    const meta = { id: null, outputCount: 0 }
-    for await (const e of this.parseStreamResponse(response)) {
+    const meta = { id: null, outputCount: 0, completed: false }
+    for await (const e of this.parseStreamResponse(response, onStreamActivity)) {
       if (e.type === '_response_meta') { meta.id = e.id; continue }  // 内部事件不外传
       if (e.type === '_output_index') { meta.outputCount = Math.max(meta.outputCount, (e.index ?? 0) + 1); continue }
+      if (e.type === 'done') meta.completed = true
       yield e
     }
-    if (this.protocol === 'responses' && meta.id) {
+    if (this.protocol === 'responses' && meta.id && meta.completed) {
       this._rememberRequestForIncremental(
         { input: this._lastBuiltFullInput || [] },
         meta.id,
@@ -970,7 +1139,7 @@ export class ApiClient {
         if (idx >= cutoff || m?.role !== 'user' || !Array.isArray(m.content)) return m
         let changed = false
         const content = m.content.map(b => {
-          if (b?.type !== 'tool_result' || b._microcompacted) return b
+          if (b?.type !== 'tool_result' || b._microcompacted || Array.isArray(b.content)) return b
           const name = toolNameById.get(String(b.tool_use_id || ''))
           // 元信息类豁免：任务要求、队友消息、子 Agent 产出、多模态注入——清了拿不回来
           if (name && MICRO_PROTECTED_TOOLS.has(name)) return b
@@ -1038,6 +1207,11 @@ export class ApiClient {
   _applyIncremental(body) {
     if (this.protocol !== 'responses') return
     if (!Array.isArray(body.input)) return
+    // 一次性媒体不参与增量续接，也不保留包含原文件的全量快照。
+    if (body.input.some(item => Array.isArray(item.content) && item.content.some(b => b.type === 'input_video_reference' || b.type === 'input_audio'))) {
+      this.resetIncrementalState()
+      return
+    }
     // 【必须先存全量快照】body.input 马上可能被换成裁剪版（slice 出新数组），
     // 而「失败重发全量」「下一轮算跳过长度」都要用完整那一个。
     this._lastBuiltFullInput = body.input
@@ -1146,8 +1320,8 @@ export class ApiClient {
    */
   _rememberRequestForIncremental(body, responseId, responseItemCount = 0) {
     if (this.protocol !== 'responses') return
-    if (!responseId) { this._lastResponseId = null; this._lastInputInfo = null; return }
-    const items = Array.isArray(body?.input) ? body.input : []
+    if (!responseId || !body?.input?.length) { this._lastResponseId = null; this._lastInputInfo = null; return }
+    const items = body.input
     this._lastResponseId = responseId
     this._lastInputInfo = {
       count: items.length,
@@ -1249,6 +1423,16 @@ export class ApiClient {
     return out
   }
 
+  _nativePart(block) {
+    if (this.protocol !== 'responses') throw new Error('原生音视频需要 Responses API。')
+    if (block.type === 'input_audio') {
+      assertNativeMedia('audio', this)
+      return { type: 'input_audio', audio_url: block.audio_url, ...(block.format ? { format: block.format } : {}) }
+    }
+    assertNativeMedia('video', this)
+    return { type: 'input_video_reference', execution: 'client', video_id: block.video_id }
+  }
+
   buildOpenAIBody({ system, messages, tools, maxTokens, temperature, stream, thinkingEffort = null }) {
     const openaiMessages = []
     // systemTopLevel: 实测 sotamodel 网关对 messages[0] 里的大 system 间歇性返回空流
@@ -1262,11 +1446,13 @@ export class ApiClient {
         if (msg.role === 'assistant' && msg.reasoning_content) this.attachReasoning(om, msg.reasoning_content)
         openaiMessages.push(om)
       } else if (Array.isArray(msg.content)) {
-        if (msg.role === 'user' && msg.content.some(b => b && b.type === 'image_url')) {
+        if (msg.role === 'user' && !msg.content.some(b => b?.type === 'tool_result')
+            && msg.content.some(b => b?.type === 'image_url' || isNativeMedia(b))) {
           const parts = []
           for (const b of msg.content) {
             if (!b || typeof b !== 'object') continue
             if (b.type === 'text' && b.text) parts.push({ type: 'text', text: sanitizeTextForApi(b.text) })
+            else if (isNativeMedia(b)) parts.push(this._nativePart(b))
             else if (b.type === 'image_url' && b.image_url?.url) {
               if (this._visionDisabled) {
                 const path = msg.content.find(x => x?.type === 'web_attachment' && x?.file_type === 'image' && x?.path)?.path
@@ -1418,6 +1604,8 @@ export class ApiClient {
         if (!b || typeof b !== 'object') continue
         if (b.type === 'text' && b.text) {
           content.push({ type: 'input_text', text: sanitizeTextForApi(b.text) })
+        } else if (isNativeMedia(b)) {
+          content.push(this._nativePart(b))
         } else if (b.type === 'image_url' && b.image_url?.url) {
           if (this._visionDisabled) {
             const path = Array.isArray(msg.content) ? msg.content.find(x => x?.type === 'web_attachment' && x?.file_type === 'image' && x?.path)?.path : null
@@ -1540,9 +1728,9 @@ export class ApiClient {
     let finish = 'stop'
     if (toolCalls.length > 0) finish = 'tool_calls'
     else if (json.status === 'incomplete') {
-      finish = json.incomplete_details?.reason === 'max_output_tokens' ? 'length' : 'stop'
-    } else if (json.status === 'failed') {
-      finish = 'stop'
+      finish = json.incomplete_details?.reason === 'max_output_tokens' ? 'length' : 'incomplete'
+    } else if (json.status && json.status !== 'completed') {
+      finish = json.status
     }
 
     // usage 改名：Responses 用 input_tokens/output_tokens（OpenAI 旧名），
@@ -1658,11 +1846,19 @@ export class ApiClient {
         yield { type: 'done', reason, usage }
         break
       }
-      case 'response.failed':
+      case 'response.failed': {
+        const r = j.response || {}
+        yield { type: 'parse_error', protocol: 'responses', error: r.error?.message || 'response.failed', data: data.slice(0, 200) }
+        break
+      }
       case 'response.incomplete': {
         const r = j.response || {}
-        const reason = r.incomplete_details?.reason === 'max_output_tokens' ? 'length' : 'stop'
-        yield { type: 'done', reason, usage: r.usage || null }
+        if (r.incomplete_details?.reason === 'max_output_tokens') {
+          const u = r.usage || {}
+          yield { type: 'done', reason: 'length', usage: { prompt_tokens: u.input_tokens ?? 0, completion_tokens: u.output_tokens ?? 0 } }
+        } else {
+          yield { type: 'parse_error', protocol: 'responses', error: r.incomplete_details?.reason || 'response.incomplete', data: data.slice(0, 200) }
+        }
         break
       }
       case 'error': {
@@ -1676,7 +1872,7 @@ export class ApiClient {
     }
   }
 
-  async *parseResponsesStream(response) {
+  async *parseResponsesStream(response, onStreamActivity = null) {
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
@@ -1685,6 +1881,9 @@ export class ApiClient {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        if (value?.byteLength && onStreamActivity) {
+          try { onStreamActivity(value.byteLength) } catch {}
+        }
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split('\n')
         buffer = lines.pop() || ''
@@ -1753,6 +1952,11 @@ export class ApiClient {
         .map(block => String(block.path))
       let changed = false
       const newContent = msg.content.map(block => {
+        if (block?.type === 'tool_result' && Array.isArray(block.content)) {
+          if (!block.content.some(p => p?.type === 'image_url')) return block
+          changed = true
+          return { ...block, content: block.content.map(p => p?.type === 'image_url' ? { type: 'text', text: IMAGE_OMITTED } : p) }
+        }
         if (block && block.type === 'image_url') {
           changed = true
           const pathHint = attachmentPaths.length
@@ -1839,6 +2043,7 @@ export class ApiClient {
     const blocks = []
     let textParts = []
     for (const block of msg.content) {
+      if (isNativeMedia(block)) throw new Error('Anthropic Messages 不支持原生音视频输入。')
       if (block.type === 'text') textParts.push(sanitizeTextForApi(block.text))
       else if (block.type === 'image_url' && block.image_url?.url) {
         if (this._visionDisabled) {
@@ -1955,8 +2160,9 @@ export class ApiClient {
         ? lastAssistant.tool_calls.map(tc => tc?.id).filter(Boolean)
         : [])
       for (const tr of toolResults) {
-        // OpenAI tool 消息必须直接响应前一个 assistant.tool_calls 里的 id
+        // Chat 的 tool 消息只能发文字；图片放在整组工具结果之后的 user 消息里。
         if (!tr.tool_call_id || !validToolCallIds.has(tr.tool_call_id)) continue
+        if (Array.isArray(tr.content)) imageParts.push(...tr.content.filter(p => p.type === 'image_url'))
         const tc = typeof tr.content === 'string' ? sanitizeTextForApi(tr.content)
           : Array.isArray(tr.content)
             ? tr.content.map(p => (p?.type === 'text' ? sanitizeTextForApi(p.text) : '[image]')).join('\n')
@@ -2031,9 +2237,7 @@ export class ApiClient {
     //   - watchdog 覆盖整个流、且每收到数据就 reset，只在「真的持续无数据」时才响。
     // 留 watchdog 的理由：它是唯一能覆盖 body 阶段的，也不会误杀慢首字节。
     //
-    // 删掉 api 层这一层不会失去兜底：下面 946 行把 agent 传进来的 signal
-    // （= streamSignal）挂到了 controller 上，watchdog 触发 streamController.abort()
-    // 时会经 onExternalAbort 传导到这个 fetch，请求照样被中断。
+    // fetch 收到响应头就返回；外部取消信号必须一直连接到响应体读取结束。
     // 曾经的 300s+300s 双层就是「建连超时(150s)重试」紧跟「Stream timeout(300s)」
     // 这种报错来源说不清的根源。
     const timeout = stream ? 0 : this.timeout
@@ -2052,22 +2256,14 @@ export class ApiClient {
     let keyRotations = 0  // 已轮换过多少个 key（上限 = 池大小，防止绕圈重复试）
     for (let attempt = 0; attempt < this.maxRetries; attempt++) {
       if (signal?.aborted) throw interruptedError()
-      let controller = null
       let timer = null
-      let externalAbort = false
-      let onExternalAbort = null
       try {
-        controller = new AbortController()
-        onExternalAbort = () => {
-          externalAbort = true
-          controller.abort()
+        let requestSignal = signal
+        if (timeout > 0) {
+          const controller = new AbortController()
+          timer = setTimeout(() => controller.abort(), timeout)
+          requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
         }
-        if (signal) {
-          signal.addEventListener('abort', onExternalAbort, { once: true })
-          if (signal.aborted) onExternalAbort()
-        }
-        // timeout <= 0 表示「不在这一层设超时」（流式：交给 agent watchdog）
-        if (timeout > 0) timer = setTimeout(() => controller.abort(), timeout)
         const headers = { 'Content-Type': 'application/json' }
         if (isAnthropic) {
           headers['x-api-key'] = this.apiKey
@@ -2116,7 +2312,7 @@ export class ApiClient {
           method: 'POST',
           headers,
           body: payload,
-          signal: controller.signal,
+          signal: requestSignal,
         })
         this._lastPhase = {
           phase: 'headers_received', at: Date.now(), serMs,
@@ -2155,6 +2351,17 @@ export class ApiClient {
             err.statusCode = status
             err.responseBody = errorBody
             err.isIncrementalRejection = true
+            throw err
+          }
+          // 明确的图片拒收不能先降级思考参数，否则重试仍带原图且误记端点能力。
+          if (isVisionCapabilityError(errorBody, status)
+              && /"type":"(?:image_url|input_image|image)"/.test(payload)) {
+            this._visionDisabled = true
+            this.resetIncrementalState()
+            const err = new Error(`HTTP ${status}: ${errorBody.slice(0, 300)}`)
+            err.statusCode = status
+            err.responseBody = errorBody
+            err.isVisionCapabilityError = true
             throw err
           }
           // 部分中转把不支持的思考参数包装成 400/422，甚至 429 invalid_request。
@@ -2198,17 +2405,6 @@ export class ApiClient {
             this._reasoningHistoryDisabled = true
             attempt-- // 兼容降级不消耗正常网络重试次数
             continue
-          }
-          // 模型能力不支持（最常见：非 vision 模型收到图片 → MODEL_CAPABILITY_NOT_SUPPORTED: vision）。
-          // 标记降级 + 抛带 isVisionCapabilityError 的错误；Agent 会剥离历史图片后自动重试，
-          // 用户无需再靠 /compact 清掉污染历史。
-          if (isVisionCapabilityError(errorBody, status)) {
-            this._visionDisabled = true
-            const err = new Error(`HTTP ${status}: ${errorBody.slice(0, 300)}`)
-            err.statusCode = status
-            err.responseBody = errorBody
-            err.isVisionCapabilityError = true
-            throw err
           }
           // 【image_url 形态不对 → 切形态交给调用方重建重发】
           //
@@ -2311,7 +2507,7 @@ export class ApiClient {
         this.keyPool.markSuccess()
         return response
       } catch (e) {
-        if (externalAbort || signal?.aborted) throw interruptedError()
+        if (signal?.aborted) throw interruptedError()
         if (e.name === 'AbortError') {
           // 流式下 timeout=0（本层不计时），watchdog 的 abort 已在上一行被
           // signal?.aborted 拦成 interruptedError，所以这里只会是网络级 abort。
@@ -2363,7 +2559,6 @@ export class ApiClient {
         }
       } finally {
         if (timer) clearTimeout(timer)
-        if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort)
       }
     }
     throw lastError
@@ -2378,16 +2573,16 @@ export class ApiClient {
     return Math.min(max, Math.round(exp + jitter))
   }
 
-  async *parseStreamResponse(response) {
+  async *parseStreamResponse(response, onStreamActivity = null) {
     if (this.protocol === 'anthropic') {
-      yield* this.parseAnthropicStream(response)
+      yield* this.parseAnthropicStream(response, onStreamActivity)
       return
     }
     if (this.protocol === 'responses') {
-      yield* this.parseResponsesStream(response)
+      yield* this.parseResponsesStream(response, onStreamActivity)
       return
     }
-    yield* this.parseOpenAIStream(response)
+    yield* this.parseOpenAIStream(response, onStreamActivity)
   }
 
   *parseOpenAISSELine(line) {
@@ -2403,7 +2598,7 @@ export class ApiClient {
     }
   }
 
-  async *parseOpenAIStream(response) {
+  async *parseOpenAIStream(response, onStreamActivity = null) {
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
@@ -2411,6 +2606,9 @@ export class ApiClient {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        if (value?.byteLength && onStreamActivity) {
+          try { onStreamActivity(value.byteLength) } catch {}
+        }
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split('\n')
         buffer = lines.pop() || ''
@@ -2456,7 +2654,7 @@ export class ApiClient {
     }
   }
 
-  async *parseAnthropicStream(response) {
+  async *parseAnthropicStream(response, onStreamActivity = null) {
     // Anthropic 流式：每行 "event: xxx\ndata: {...}"
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
@@ -2466,6 +2664,9 @@ export class ApiClient {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        if (value?.byteLength && onStreamActivity) {
+          try { onStreamActivity(value.byteLength) } catch {}
+        }
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split('\n')
         buffer = lines.pop() || ''

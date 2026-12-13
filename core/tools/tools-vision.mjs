@@ -4,7 +4,8 @@ import { captureScreen } from '../phone/device.mjs'
 import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { homedir } from 'node:os'
-import { isImagePath, isVideoPath, extractVideoFrames, loadImageBlock, MAX_BYTES } from '../phone/image.mjs'
+import { isImagePath, extractVideoFrames, loadImageBlock, MAX_BYTES } from '../phone/image.mjs'
+import { AUDIO_DISABLED, loadNativeMedia, mediaKind } from '../phone/media.mjs'
 import { ocrImage, analyzeImage, availableOcrLangs } from '../phone/ocr.mjs'
 import { getWorkspacePath } from '../infra/workspace.mjs'
 
@@ -16,19 +17,6 @@ const DEFAULT_SHOT_DIR = () => getWorkspacePath()
 let visionApi = null
 
 export function setVisionApi(api) { visionApi = api || null }
-
-// ═══ 识图能力降级（与 tools-phone.mjs 同一套语义）═══
-//
-// 网关对不支持的模型不报错，而是在正文里塞
-//   [Image input omitted: selected model does not support vision.]
-// 返回 200。图片被静默丢弃，而工具全程"正常" —— 于是 catch 里的 OCR
-// 降级路径永远走不到，用户只看到"模型看不到图"。
-// agent 嗅到那句占位文本后会调 markVisionUnavailable()，之后这里直接走 OCR。
-let visionKnownUnavailable = false
-
-export function markVisionUnavailable() { visionKnownUnavailable = true }
-export function visionUnavailable() { return visionKnownUnavailable }
-export function resetVisionUnavailable() { visionKnownUnavailable = false }
 
 /** OCR 转述兜底：先试后端分析（若配了识图 Provider），失败退本地 tesseract。 */
 async function ocrDescribe(imagePath, prompt) {
@@ -93,7 +81,7 @@ export class ViewImageTool extends Tool {
         detail === 'original' ? 'detail: original' : 'detail: high',
       ].filter(Boolean).join('\n')
       // 已知当前模型看不了图 → 直接 OCR，别发出去白跑一轮
-      if (visionKnownUnavailable) {
+      if (ctx.visionUnavailable) {
         const text = await ocrDescribe(p, input.prompt)
         return [header, `engine: OCR 转述（当前模型不支持读图，图片未发送）`, '--- 识别结果 ---', text].join('\n')
       }
@@ -131,22 +119,46 @@ export class ViewImageTool extends Tool {
   }
 }
 
-/**
- * 识视频工具：ffmpeg 抽关键帧，帧作为原生图片直喂主模型（与 ViewImage 同链路）。
- */
+export class ViewAudioTool extends Tool {
+  constructor() {
+    super({
+      name: 'ViewAudio',
+      description: '读取本地音频供当前模型听取、转写或分析（WAV、MP3、M4A 等，最大 25MB）。音频关闭时拒绝读取，向用户转达开启命令，不要自行开启。',
+      input_schema: {
+        type: 'object',
+        properties: {
+          file_path: { type: 'string', description: '音频文件绝对或相对路径' },
+          prompt: { type: 'string', description: '可选：希望重点听什么' },
+        },
+        required: ['file_path'],
+      },
+      isReadOnly: () => true,
+      isConcurrencySafe: () => true,
+      validateInput: input => input?.file_path ? null : 'file_path is required',
+    })
+  }
+
+  async execute(input, ctx = {}) {
+    if (ctx.media?.audio !== true) throw new Error(AUDIO_DISABLED)
+    const path = resolve(ctx.cwd || process.cwd(), String(input.file_path).replace(/^~/, homedir()))
+    if (mediaKind(path, ctx.mimeType) !== 'audio') throw new Error(`不支持的音频格式: ${path}`)
+    const block = loadNativeMedia(path, 'audio', ctx.media, ctx.mimeType)
+    return { __type: 'media', path, text: `原生音频：${path}${input.prompt ? `（${input.prompt}）` : ''}`, block }
+  }
+}
+
 export class ViewVideoTool extends Tool {
   constructor() {
     super({
       name: 'ViewVideo',
       description:
-        '读取本地视频并抽取关键帧，帧以**原生多模态直接注入对话**——主模型亲自看画面（人物、物体、动作、字幕、界面）' +
-        '（MP4/MOV/WebM/MKV，约 100MB 内）。用户说「看看这个视频」「视频里有什么」时用。max_frames 控制抽帧数（默认 4）。',
+        '读取本地视频（MP4/MOV/WebM/MKV 等，最大 100MB）。当前 Provider 开启原生视频时，通过 Responses API 按模型请求读取画面和声音；否则抽取关键帧识图，无法听到声音。',
       input_schema: {
         type: 'object',
         properties: {
           file_path: { type: 'string', description: '视频文件绝对或相对路径' },
           prompt: { type: 'string', description: '可选：希望重点看什么（分析备忘）' },
-          max_frames: { type: 'number', description: '可选：最大抽帧数，默认 4（不超过 6；每帧都是一张图，注意 token 消耗）' },
+          max_frames: { type: 'number', description: '仅抽帧模式有效：默认 4，最多 6 帧' },
         },
         required: ['file_path'],
       },
@@ -165,7 +177,11 @@ export class ViewVideoTool extends Tool {
     const rawPath = String(input.file_path).replace(/^~/, homedir())
     const p = resolve(ctx.cwd || process.cwd(), rawPath)
     if (!existsSync(p)) throw new Error(`视频不存在: ${p}`)
-    if (!isVideoPath(p)) throw new Error(`不是支持的视频扩展名: ${p}`)
+    if (mediaKind(p, ctx.mimeType) !== 'video') throw new Error(`不支持的视频格式: ${p}`)
+    if (ctx.media?.video === true) {
+      const block = loadNativeMedia(p, 'video', ctx.media, ctx.mimeType)
+      return { __type: 'media', path: p, text: `原生视频：${p}${input.prompt ? `（${input.prompt}）` : ''}`, block }
+    }
 
     const maxFrames = Math.min(Math.max(Math.floor(input.max_frames || 4), 1), 6)
     const frames = extractVideoFrames(p, { maxFrames })
@@ -206,14 +222,20 @@ export class ViewVideoTool extends Tool {
     }
     return lines.join('\n')
   }
+}
 
-  async run(input, ctx = {}) {
-    const v = this.validateInput(input)
-    if (!v.valid) throw new Error(`参数校验失败: ${(v.errors || []).join('; ')}`)
-    const perm = await this.checkPermissions(input)
-    if (perm.behavior === 'deny') throw new Error(`权限被拒绝: ${perm.message || ''}`)
-    return this.execute(perm.updatedInput || input, ctx)
+export async function appendMediaFiles(content, files, media) {
+  if (!files.length) return content
+  if (media.audio !== true && files.some(f => mediaKind(f.path, f.mimeType) === 'audio')) throw new Error(AUDIO_DISABLED)
+  const blocks = Array.isArray(content) ? [...content] : [{ type: 'text', text: content }]
+  for (const { path, mimeType } of files) {
+    const tool = mediaKind(path, mimeType) === 'audio' ? new ViewAudioTool() : new ViewVideoTool()
+    const result = await tool.run({ file_path: path }, { media, mimeType })
+    if (typeof result === 'string') blocks.push({ type: 'text', text: result })
+    else if (result.__type === 'media') blocks.push(result.block)
+    else blocks.push({ type: 'text', text: result.text }, ...result.images)
   }
+  return blocks
 }
 
 /** 截当前屏幕并交给主模型看（失败降级 OCR） */

@@ -480,7 +480,7 @@ CLAUDE.md 是项目级记忆文件，用 \`/memory\` 管理，启动时自动加
 # 其它约定
 
 - **撤销 / 回收站**：文件修改会自动创建快照，用户可用 \`/undo\` 撤销最近的修改、\`/rewind\` 查看检查点、\`/trash\` 看回收站（大改动的旧版本会自动备份到 \`~/.claude-code-mobile/trash/\`）。
-- **图片在历史里**：只有最近一张还带图，更早的轮次原图会被替换成「（图片已省略）」占位文字。看到占位符不要慌 —— 说明那图你之前已经看过、也分析过了，需要重看时用占位符旁标注的本地路径 ViewImage 再读一次（图片文件一直在磁盘上）。
+- **历史图片**：识图模型会收到未压缩历史中的图片，不因看过或轮次久远而省略。图片被省略不代表已经看过；不要猜测图片内容。需要重看时可用 ViewImage 读取仍可用的本地原图。
 - **Hooks**：支持 12 个事件（PreToolUse / PostToolUse / PostToolUseFailure / PermissionDenied / UserPromptSubmit / SessionStart / SessionEnd / PreCompact / PostCompact / Stop / SubagentStart / SubagentStop）。PreToolUse 输出 \`DENY: 原因\` 可阻止工具执行；Stop hook 输出 \`BLOCK: 原因\` 会注入原因并继续跑一轮（最多 3 次，防死循环）。hook 的输出当成用户反馈来处理 —— 它代表用户事先设定的意图，不是系统噪音。
 - **\`/clear\` 是开新会话**（\`/reset\` \`/new\` 是它的别名，三者等价）：旧会话先存盘，可用 \`/resume <旧ID>\` 找回。想**清空当前会话的记录、会话 ID 不变**，用 \`/clear-history\`（清空前自动存档，\`/clear-restore\` 可捞回）。用户说「清空对话」时先分清他要的是哪个。
 - **\`/replay\` 默认关闭**：进入会话时默认不显示（**默认**）历史正文，想看时用 \`/replay on\` 开。对话内容本身完整保留，只是不显示。用户抱怨「切回会话看不到之前的内容」时先想到这个。

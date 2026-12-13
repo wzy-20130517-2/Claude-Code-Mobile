@@ -559,6 +559,8 @@ function buildConfig({ url, model, apiKey, protocol, name, workspace }) {
     providers: {
       '1': {
         name, url, model, apiKey,
+        video: false,
+        audio: false,
         // openai 是默认值、不必写盘；其它协议必须显式存 ——
         // 否则重启后按 openai 发请求，端点错、用户看到莫名的 404。
         ...(protocol && protocol !== 'openai' ? { protocol } : {}),

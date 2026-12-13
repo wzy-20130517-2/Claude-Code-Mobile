@@ -27,7 +27,7 @@ import { HashlineReadTool, HashlineEditTool, HashlineGrepTool } from '../tools/t
 import { ApplyPatchTool, TestTool, DiagnosticsTool, RepoMapTool, SymbolsTool, SafeRenameTool, SleepTool } from '../tools/tools-smart.mjs'
 import { LspTool } from '../tools/lsp.mjs'
 import { MonitorTool } from '../tools/tools-monitor.mjs'
-import { ViewImageTool, ViewVideoTool, ScreencapTool } from '../tools/tools-vision.mjs'
+import { ViewImageTool, ViewVideoTool, ViewAudioTool, ScreencapTool } from '../tools/tools-vision.mjs'
 import { ImageGenTool } from '../tools/tools-imagegen.mjs'
 // 【Web 与 CLI 工具对齐】这五组工具以前只在 index.mjs（CLI 路径）注册，
 // web/ 走的 engine-setup 一条都没有 —— 于是 Web 里 AI 看不到目标契约、
@@ -160,6 +160,7 @@ export function createEngineToolkit(opts = {}) {
   registry.register(new SleepTool())
   registry.register(new ViewImageTool())
   registry.register(new ViewVideoTool())
+  registry.register(new ViewAudioTool())
   if (opts.includeScreencap !== false) registry.register(new ScreencapTool())
   // 【2026-10-11 Present 下线】ImageGen 生成图片后仍要通知宿主展示 ——
   // 回调名保留 onPresent（它是「产出了可视内容」的通用通知），但不再有

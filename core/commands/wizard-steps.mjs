@@ -99,6 +99,8 @@ export function applyProviderAdd(answers, ctx) {
     url: answers.url,
     model: answers.model,
     apiKey: keys[0] || '',
+    video: false,
+    audio: false,
   }
   if (keys.length > 1) prov.apiKeys = keys
   // 协议：openai 是默认值不落盘（保持配置干净）；其它必须显式存

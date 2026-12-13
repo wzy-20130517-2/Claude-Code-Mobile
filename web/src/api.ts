@@ -10,7 +10,7 @@ export interface Conversation {
   updated_at: string
   workspacePath?: string
 }
-export interface Provider { id: string; name: string; model: string; protocol: string; vision?: boolean; url?: string; baseUrl?: string; apiKey?: string; models?: any[]; supportsWebSearch?: boolean; webSearchStrategy?: string; thinking?: { enabled?: boolean; effort?: string; show?: boolean; replay?: boolean }; apiKeys?: string[]; maxOutputTokens?: number; systemTopLevel?: boolean; enabled?: boolean; temperature?: number; hasTavilyKey?: boolean; visionProviderId?: string | null;
+export interface Provider { id: string; name: string; model: string; protocol: string; vision?: boolean; video?: boolean; audio?: boolean; url?: string; baseUrl?: string; apiKey?: string; models?: any[]; supportsWebSearch?: boolean; webSearchStrategy?: string; thinking?: { enabled?: boolean; effort?: string; show?: boolean; replay?: boolean }; apiKeys?: string[]; maxOutputTokens?: number; systemTopLevel?: boolean; enabled?: boolean; temperature?: number; hasTavilyKey?: boolean; visionProviderId?: string | null;
   // 前端用 format 表示 API 协议（服务端存的是 protocol）；这两个名字历史上并存，
   // 类型里都声明，避免设置页到处报「属性不存在」。
   format?: string; webSearchTestedAt?: string; webSearchTestReason?: string }

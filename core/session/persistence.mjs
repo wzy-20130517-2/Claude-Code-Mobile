@@ -181,6 +181,13 @@ export function restoreSessionContext(agent, data) {
   if (Number.isFinite(tokens) && tokens >= 0) {
     agent.setLastPromptTokens?.(tokens, data.contextApprox === true)
   }
+  const usage = agent.getTokenUsage?.()
+  if (usage) {
+    for (const key of Object.keys(usage)) {
+      const saved = data.tokenUsage?.[key]
+      usage[key] = Number.isFinite(saved) && saved >= 0 ? saved : 0
+    }
+  }
 }
 
 /** 元数据字段：这些进首行，不进消息流。 */

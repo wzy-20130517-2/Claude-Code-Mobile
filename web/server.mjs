@@ -29,7 +29,6 @@ import { CompactService } from '../core/session/compact.mjs'
 import { CustomCommandLoader } from '../core/commands/custom-commands.mjs'
 import { SkillLoader, expandActiveSkill, globalSkillsDir } from '../core/commands/skills.mjs'
 // 【2026-10-03】backup 模块已删除（自动备份功能下线）
-import { backupBeforeCompact } from '../core/session/compact-trash.mjs'
 import { listTrash, restoreTrash, clearTrash } from '../core/session/trash.mjs'
 import { MultiUndoStore } from '../core/session/undo-multi.mjs'
 import { HookManager } from '../core/infra/hooks.mjs'
@@ -42,6 +41,8 @@ import { atomicWrite } from '../core/infra/atomic.mjs'
 import { InputHistory } from '../core/agent/agent-tools.mjs'
 import { extractAtRefs, buildAtContext } from '../core/infra/at-refs.mjs'
 import { setVisionConfig } from '../core/phone/ocr.mjs'
+import { AUDIO_DISABLED, mediaKind, mediaPaths } from '../core/phone/media.mjs'
+import { appendMediaFiles } from '../core/tools/tools-vision.mjs'
 import { WEB_SYSTEM_PROMPT, WEB_SESSION_START_PROMPT } from './prompts.mjs'
 import { buildCommandTable } from '../core/commands/cmd-registry.mjs'
 // 【2026-10-05】命令列表改从 catalog 取（与 CLI 同一份真值源）——
@@ -332,37 +333,42 @@ function modelForRuntime(runtime, provider) {
   const resolved = provider || providerForRuntime(runtime).provider
   return runtime.model || resolved?.model || ''
 }
-function sanitizeHistoryForStorage(history = []) {
-  const replace = value => {
-    if (Array.isArray(value)) return value.map(replace)
-    if (!value || typeof value !== 'object') return value
-    if (value.type === 'image_url' && value.image_url?.url?.startsWith('data:')) {
-      return { type: 'text', text: '[图片已上传，刷新后不重复注入图片数据]' }
-    }
-    const output = {}
-    for (const [key, child] of Object.entries(value)) output[key] = replace(child)
-    return output
-  }
-  return replace(history)
+// 上传原图已在 web-uploads，存档只记 ID。工具截图和视频帧没有持久上传 ID，保留快照。
+function storedHistory(history) {
+  return history.map(msg => {
+    if (!Array.isArray(msg.content) || !msg.content.some(b => b?.type === 'image_url' && b.uploadId)) return msg
+    return { ...msg, content: msg.content.map(b => b?.type === 'image_url' && b.uploadId
+      ? { type: 'web_image_ref', id: b.uploadId } : b) }
+  })
 }
 
-// 兼容修复前写入磁盘的 base64 图片会话：服务启动时一次性瘦身，避免刷新/侧栏读历史直接卡住。
+function restoreHistory(history) {
+  return history.map(msg => {
+    if (!Array.isArray(msg.content)) return msg
+    const content = msg.content.map((b, i) => {
+      const next = msg.content[i + 1]
+      const legacy = b?.type === 'text' && b.text === '[图片已上传，刷新后不重复注入图片数据]'
+      const id = b?.type === 'web_image_ref' ? b.id : legacy && next?.type === 'web_attachment' && next.file_type === 'image' ? next.id : null
+      if (!id) return b
+      const meta = getUpload(id)
+      if (meta && meta.fileType === 'image') {
+        try { return uploadImageBlock(meta) } catch {}
+      }
+      return { type: 'text', text: '[图片已省略：原附件不可读取]' }
+    })
+    return { ...msg, content }
+  })
+}
+
+function uploadImageBlock(meta) {
+  const data = readFileSync(meta.path, 'base64')
+  return { type: 'image_url', uploadId: meta.fileId, image_url: { url: `data:${meta.mimeType};base64,${data}` } }
+}
 function normalizeStoredModel(model) {
   const value = String(model || '')
   return value.endsWith('-thinking') ? value.slice(0, -9) : (value || null)
 }
 
-function migrateStoredImageSessions() {
-  for (const id of store.list()) {
-    const session = store.load(id)
-    if (!session?.messages) continue
-    const clean = sanitizeHistoryForStorage(session.messages)
-    if (JSON.stringify(clean).length >= JSON.stringify(session.messages).length) continue
-    session.messages = clean
-    try { store.save(id, session) } catch (error) { console.error('[web] 图片会话迁移失败:', id, error?.message || error) }
-  }
-}
-migrateStoredImageSessions()
 
 function saveRuntime(runtime) {
   if (runtime.agent) Object.assign(runtime, sessionContextMetadata(runtime.agent))
@@ -385,7 +391,7 @@ function saveRuntime(runtime) {
     contextApprox: runtime.contextApprox === true,
     createdAt: runtime.createdAt,
     updatedAt: runtime.updatedAt || new Date().toISOString(),
-    messages: sanitizeHistoryForStorage(runtime.history),
+    messages: storedHistory(runtime.history),
     display: {},
   })
 }
@@ -481,7 +487,7 @@ function captureWebInput(type, content) {
 function prepareWebModelText(text, workspacePath) {
   const value = String(text || '')
   try {
-    const { refs } = extractAtRefs(value)
+    const refs = extractAtRefs(value).refs.filter(ref => !mediaKind(ref))
     if (!refs.length) return { modelText: value, refs: [] }
     const { block, loaded, missing } = buildAtContext(refs, workspacePath || loadWebSettings().workspacePath)
     return {
@@ -554,22 +560,26 @@ function sanitizeUiUserText(text) {
   }, value.length)
   return value.slice(0, cut).replace(/\n<文件内容>[\s\S]*$/, '').trimEnd()
 }
-function buildUserContent(text, attachmentList = []) {
-  const attachments = (Array.isArray(attachmentList) ? attachmentList : []).map(item => getUpload(item?.fileId || item?.id, item)).filter(Boolean)
-  if (!attachments.length) return String(text || '')
+function resolveAttachments(list) {
+  return (Array.isArray(list) ? list : []).map(item => getUpload(item?.fileId || item?.id, item)).filter(Boolean)
+}
+
+async function buildUserContent(text, attachmentList, api, mediaRefs) {
+  const attachments = resolveAttachments(attachmentList)
+  const files = mediaRefs.map(path => ({ path }))
+  if (!attachments.length && !files.length) return String(text || '')
   const blocks = [{ type: 'text', text: String(text || '') }]
   for (const meta of attachments) {
     const attachmentBlock = { type: 'web_attachment', id: meta.fileId, file_name: meta.fileName, file_type: meta.fileType, mime_type: meta.mimeType, file_size: meta.size, path: meta.path }
-    if (meta.fileType === 'image') {
+    if (mediaKind(meta.path, meta.mimeType)) {
+      files.push(meta)
+      blocks[0].text += `\n\n${attachmentText(meta)}`
+    } else if (meta.fileType === 'image') {
       // 无论是否内联给模型，都把路径与动作指令放进 text：
       // Provider 不支持 vision 时 api.mjs 会剥掉 image_url；没有这段模型只能看到「图片已省略」，
       // 现在仍能明确调用 ViewImage 读取原图（而不是假装看到了图片）。
       blocks[0].text += `\n\n[图片附件：${meta.fileName}\n本地路径：${meta.path}\n若你不能直接看到图片，必须调用 ViewImage 工具并传入上面的本地路径；不要只说「图片已省略」。]`
-      // 大图不内联 base64：内联内容会进入历史并在刷新时重新加载，易把页面卡死。
-      if (meta.size <= 1.5 * 1024 * 1024) {
-        const data = readFileSync(meta.path).toString('base64')
-        blocks.push({ type: 'image_url', image_url: { url: `data:${meta.mimeType};base64,${data}` } })
-      }
+      blocks.push(uploadImageBlock(meta))
     } else if (/^(text\/|application\/(json|javascript|xml))/.test(meta.mimeType) || /\.(txt|md|csv|json|xml|yaml|yml|js|jsx|ts|tsx|py|java|cpp|c|h|cs|go|rs|rb|php|swift|kt|scala|html|css|scss|less|sql|sh|bash|vue|svelte|lua|r|m|pl|ex|exs)$/i.test(meta.fileName)) {
       const content = readFileSync(meta.path, 'utf8').slice(0, 2 * 1024 * 1024)
       blocks[0].text += `\n\n${attachmentText(meta)}\n<文件内容>\n${content}\n</文件内容>`
@@ -578,7 +588,7 @@ function buildUserContent(text, attachmentList = []) {
     }
     blocks.push(attachmentBlock)
   }
-  return blocks
+  return appendMediaFiles(blocks, files, api)
 }
 /**
  * 给设置页回显用的脱敏 key。
@@ -600,6 +610,8 @@ function publicProviders(config) {
     model: provider.model || '',
     protocol: provider.protocol || 'openai',
     vision: !!provider.vision,
+    video: provider.video === true,
+    audio: provider.audio === true,
     url: provider.url || '',
     // models 数组为空时的兜底。
     // 【为什么之前删掉、现在又加回来】早先无条件塞一条 `{id: 主模型名, name: 主模型名}`，
@@ -693,8 +705,7 @@ function toUiMessages(history = []) {
     if (entry.role === 'user') {
       // hidden 消息（系统注入 / 内部提示）和旧版已落盘的内部提示均不进气泡
       if (entry.hidden || isInternalAgentHistoryMessage(entry)) continue
-      // 图片占位符（sanitizeHistoryForStorage 把 base64 换成的说明文字）不是用户说的话，
-      // 它只是「这里原本有张图」的标记。留着会让气泡里冒出无关说明。
+      // 存档中的图片占位符不是用户输入。
       const rawText = Array.isArray(entry.content)
         ? entry.content.filter(b => b?.type === 'text').map(b => b.text).filter(t => !/^\[图片已上传，刷新后不重复注入图片数据\]$/.test(String(t || '').trim())).join('')
         : String(entry.content || '')
@@ -906,7 +917,7 @@ function getRuntime(id) {
     researchMode: !!data.research_mode,
     omitClaudeMd: data.omitClaudeMd === true,
     todos: data.todos || [],
-    history: sanitizeHistoryForStorage(data.messages || []), createdAt: data.createdAt || new Date().toISOString(), updatedAt: data.updatedAt || null,
+    history: restoreHistory(data.messages || []), createdAt: data.createdAt || new Date().toISOString(), updatedAt: data.updatedAt || null,
     events: new Set(), running: false, agent: null, controller: null, toolkit: null,
     pendingQuestions: new Map(), steeringQueue: [], commandLoader: null, skillLoader: null, compactService: null,
     // SSE 断线补发用：自增序号 + 环形缓冲；lastActiveAt 供空闲淘汰判断
@@ -1040,12 +1051,14 @@ const WEB_SUBCOMMANDS = {
   config: {
     // list 排最前：CLI 里它就是第一个候选（最常用的「看配置」入口）。
     // 上一轮我误以为它无效而删掉，导致面板里看不到、手敲又报错。
-    candidates: ['list', 'show', 'test', 'vision', 'provider', 'stream', 'maxctx', 'greeting', 'profile'],
+    candidates: ['list', 'show', 'test', 'vision', 'video', 'audio', 'provider', 'stream', 'maxctx', 'greeting', 'profile'],
     desc: {
       list: '看详情：全字段 + key 池 + 可用列表',
       show: '看全部配置详情（Provider、模型、Key、路径等）',
       test: '测真实连通性，可带 [ID]（省略=当前）',
       vision: '识图路由：on | off | set <备用id>',
+      video: '原生视频：on | off（关闭时抽帧）',
+      audio: '原生音频：on | off（关闭时拒绝）',
       provider: '增删/重命名：add | rm | rename | list',
       stream: '流式输出：on | off',
       maxctx: '设上下文窗口上限：maxctx <token 数>',
@@ -1055,6 +1068,8 @@ const WEB_SUBCOMMANDS = {
     // 三级：/config vision <on|off|set>、/config provider <add|rm|...>
     // 没有这层的话，敲完「/config vision 」面板还是列 config 的一级候选，等于没提示。
     nested: {
+      video: { candidates: ['on', 'off'], desc: { on: '直接发送视频', off: '抽帧识图' } },
+      audio: { candidates: ['on', 'off'], desc: { on: '直接发送音频', off: '拒绝音频输入' } },
       vision: {
         candidates: ['on', 'off', 'set'],
         desc: {
@@ -1680,7 +1695,7 @@ async function executeSlashCommand(runtime, raw) {
     // 只有**真的读 ctx.agent** 的命令才放这里。
     // /load /save /rename /resume /delete 是纯会话元数据操作，不需要 agent
     // —— 放进来会让它们白白等一次 buildAgent（实测首次 28 秒）。
-    const NEEDS_AGENT = new Set(['context', 'branch', 'rewind', 'copy', 'clear', 'reset', 'new', 'clear-history', 'clear-restore', 'resume'])
+    const NEEDS_AGENT = new Set(['compact', 'context', 'branch', 'rewind', 'copy', 'clear', 'reset', 'new', 'clear-history', 'clear-restore', 'resume'])
     if (NEEDS_AGENT.has(name)) {
       try { await buildAgent(runtime) } catch (e) {
         console.warn(`[web slash] /${name} 预备 agent 失败:`, e?.message || e)
@@ -1688,6 +1703,7 @@ async function executeSlashCommand(runtime, raw) {
     }
 
     const ctx = buildWebCtx(runtime, await getWebCtxDeps())
+    if (name === 'compact') ctx.hookManager = hookManager
     const { table } = buildCommandTable(ctx, { platform: 'web' })
     const handler = table.get(name)
     if (handler) {
@@ -1722,6 +1738,7 @@ async function executeSlashCommand(runtime, raw) {
       // handler 返回 null 表示"我不处理这个形态"，落到下面的手写分支
     }
   } catch (error) {
+    if (name === 'compact') return { kind: 'output', text: `压缩失败：${error.message}` }
     // WizardRequired：命令需要交互，转成前端可渲染的弹窗请求
     if (error instanceof WizardRequired) {
       return { kind: 'wizard', wizardId: error.wizardId, title: error.title, steps: error.steps }
@@ -1852,7 +1869,7 @@ async function executeSlashCommand(runtime, raw) {
     // cmd-extensions.mjs:427 也有 `if (args[0] === 'list' || !args[0])` 分支。
     // 排除的结果：用户在 Web 敲 /config list（最常用的「看配置」入口，CLI 里排第一）
     // 掉进「切 Provider」分支，报「Provider 不存在：list」—— 命令看起来是坏的。
-    const SUBCOMMANDS = ['list', 'show', 'vision', 'provider', 'stream', 'maxctx', 'greeting', 'profile']
+    const SUBCOMMANDS = ['list', 'show', 'vision', 'video', 'audio', 'provider', 'stream', 'maxctx', 'greeting', 'profile']
     let sub = args[0]?.toLowerCase()
     // `list` 是 `show` 的同义词：CLI 的补全面板把 list 排在第一位（用户习惯敲它），
     // 但 cmdConfig 只实现了 show 分支 —— 直接透传会得到「未知配置项: list」。
@@ -2341,21 +2358,7 @@ async function executeSlashCommand(runtime, raw) {
       ? '**计划模式已开启** — 我会先给出执行计划，等你确认后再动手。'
       : '**计划模式已关闭** — 恢复正常执行。' }
   }
-  if (name === 'tools' || name === 'compact') await buildAgent(runtime)
-  if (name === 'compact') {
-    const force = args[0] === 'force' || /^\d+$/.test(args[0] || '')
-    const keepLast = Math.max(1, Number(force && args[0] === 'force' ? args[1] : args[0]) || 10)
-    const before = runtime.agent.getHistory()
-    const tokenLimit = loadWebConfig().maxContextTokens || 1000000
-    try { await hookManager.trigger('PreCompact', { event: 'PreCompact', matcher: 'web', tokenCount: runtime.agent.getLastPromptTokens?.() || 0, tokenLimit }) } catch { }
-    const result = await runtime.compactService.compact(before, { keepLast, force, lastPromptTokens: runtime.agent.getLastPromptTokens?.(), maxContextTokens: tokenLimit })
-    if (!result.compacted) return { kind: 'output', text: `未执行压缩：${result.analysis?.reason || '无需压缩'}` }
-    const backupName = backupBeforeCompact(before, { sessionId: runtime.id, reason: 'web-manual', meta: { keepLast, strategy: result.strategy } })
-    runtime.agent.setHistory(result.messages)
-    runtime.history = result.messages
-    try { await hookManager.trigger('PostCompact', { event: 'PostCompact', matcher: 'web', tokenCount: runtime.agent.getLastPromptTokens?.() || 0, tokenLimit }) } catch { }
-    return { kind: 'output', text: `压缩完成，保留最后 ${keepLast} 条。完整会话已备份：${backupName}` }
-  }
+  if (name === 'tools') await buildAgent(runtime)
   // 【已删除 2026-10-03】/backup 命令（自动备份功能下线）
   // 会话重命名/清空在 Web 用侧栏与标题栏操作，不再提供 slash 版本。
   const text = formatCommandResult(name, runtime, args)
@@ -2363,7 +2366,12 @@ async function executeSlashCommand(runtime, raw) {
 }
 
 async function buildAgent(runtime) {
-  if (runtime.agent) return runtime.agent
+  if (runtime.agent) {
+    const { provider } = providerForRuntime(runtime)
+    runtime.agent.api.video = provider?.video === true
+    runtime.agent.api.audio = provider?.audio === true
+    return runtime.agent
+  }
   await mcpReady
   const { config, providerId, provider } = providerForRuntime(runtime)
   const activeModel = modelForRuntime(runtime, provider)
@@ -2372,7 +2380,7 @@ async function buildAgent(runtime) {
   runtime.skillLoader = skillLoader
   runtime.commandLoader = commandLoader
   if (!provider) throw new Error(`Provider不存在: ${runtime.providerId}`)
-  const api = new ApiClient({ baseUrl: provider.url, apiKey: provider.apiKey, apiKeys: provider.apiKeys, model: activeModel || provider.model, protocol: provider.protocol || 'openai', temperature: Number(provider.temperature) || 1, maxOutputTokens: provider.maxOutputTokens || null, thinkingConfig: thinkingConfigForRuntime(runtime, config), systemTopLevel: !!provider.systemTopLevel })
+  const api = new ApiClient({ baseUrl: provider.url, apiKey: provider.apiKey, apiKeys: provider.apiKeys, model: activeModel || provider.model, protocol: provider.protocol || 'openai', video: provider.video, audio: provider.audio, temperature: Number(provider.temperature) || 1, maxOutputTokens: provider.maxOutputTokens || null, thinkingConfig: thinkingConfigForRuntime(runtime, config), systemTopLevel: !!provider.systemTopLevel })
   const isolatedTools = new Set(['Restart', 'Screencap'])
   // 【Web 权限接入】
   //
@@ -2515,7 +2523,7 @@ async function buildAgent(runtime) {
   // 识图链路：vision=true 的当前 Provider 优先；否则（或当前视觉失败）走 Web 配置 6 的 sotamodel claude-opus-5，最后 tesseract。
   // 备用 Provider 独立于当前会话 Provider，避免用户切到纯文本模型后彻底失去看图能力。
   setVisionConfig({ vision: !!provider.vision, model: activeModel || provider.model, providerId }, api, config.providers?.[config.visionProviderId || '6'] || null)
-  runtime.compactService = new CompactService({ api, policy: { ...(config.compaction || {}), maxContextTokens: config.maxContextTokens || 1000000 } })
+  runtime.compactService = new CompactService({ api, useStream: () => loadWebConfig().stream !== false, policy: { ...(config.compaction || {}), maxContextTokens: config.maxContextTokens || 1000000 } })
   // plan/deep 是运行时状态：systemPrompt 与 maxTurns 必须每轮重新取，
   // 否则 Agent 调了 EnterPlanMode / EnterDeepMode 也不会生效（Web 之前是静态快照）。
   runtime.toolkit = toolkit
@@ -2704,7 +2712,9 @@ async function runMessage(runtime, content, attachments = [], { systemInput = fa
     agent.maxTurns = runtime.toolkit.deepMode.getMaxTurns()
     emit(runtime, 'modes', { plan: !!runtime.toolkit.planMode.enabled, deep: !!runtime.toolkit.deepMode.enabled, maxTurns: agent.maxTurns })
     emit(runtime, 'run_start', { title: runtime.title, userIndex })
-    await agent.run(buildUserContent(modelContent, attachments), { signal: runtime.controller.signal, hidden: systemInput })
+    const mediaRefs = systemInput ? [] : mediaPaths(visibleContent, runtime.workspacePath, { refsOnly: true })
+    const userContent = await buildUserContent(modelContent, attachments, agent.api, mediaRefs)
+    await agent.run(userContent, { signal: runtime.controller.signal, hidden: systemInput })
     if (runtime.runToken !== runToken) return
     runtime.history = agent.getHistory()
     // 保存后的用户块内容是注入态，另存 uiText 让刷新后气泡仍只显示用户原话。
@@ -3008,7 +3018,12 @@ const server = http.createServer(async (req, res) => {
         if (config.providers[id]) return json(res, 409, { error: 'Provider 已存在' })
         const baseUrl = String(body.baseUrl || body.url || '').trim().replace(/\/$/, '')
         if (!/^https?:\/\//i.test(baseUrl)) return json(res, 400, { error: 'API 地址必须是 http 或 https URL' })
-        config.providers[id] = { name: String(body.name || id), url: baseUrl, apiKey: String(body.apiKey || ''), model: String(body.model || ''), protocol: body.format === 'anthropic' ? 'anthropic' : 'openai', models: Array.isArray(body.models) ? body.models : [], supportsWebSearch: body.supportsWebSearch === true }
+        const protocol = String(body.protocol ?? body.format ?? 'openai').toLowerCase()
+        if (!['openai', 'anthropic', 'responses'].includes(protocol)) return json(res, 400, { error: `不支持的 API 格式：${protocol}` })
+        for (const key of ['video', 'audio']) {
+          if (body[key] !== undefined && typeof body[key] !== 'boolean') return json(res, 400, { error: `${key} 必须是布尔值` })
+        }
+        config.providers[id] = { name: String(body.name || id), url: baseUrl, apiKey: String(body.apiKey || ''), model: String(body.model || ''), protocol, models: Array.isArray(body.models) ? body.models : [], supportsWebSearch: body.supportsWebSearch === true, video: body.video === true, audio: body.audio === true }
         saveWebConfig(config)
         return json(res, 201, publicProviders(config).find(item => item.id === id))
       }
@@ -3107,6 +3122,11 @@ const server = http.createServer(async (req, res) => {
         if (body.systemTopLevel != null) provider.systemTopLevel = !!body.systemTopLevel
         // 识图开关：true 时 ViewImage/图片附件走当前 Provider，false 时由备用识图 Provider/tesseract 兜底
         if (body.vision != null) provider.vision = !!body.vision
+        for (const key of ['video', 'audio']) {
+          if (body[key] === undefined) continue
+          if (typeof body[key] !== 'boolean') return json(res, 400, { error: `${key} 必须是布尔值` })
+          provider[key] = body[key]
+        }
         // 每 Provider 独立 thinking：body.thinking 传 { enabled, effort, show } 或 null 删除
         if (body.thinking !== undefined) {
           if (body.thinking === null) delete provider.thinking
@@ -3814,8 +3834,15 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { ok: true, kind: result?.kind || 'unknown', session: sessionPayload(runtime) })
         }
         if (req.method === 'POST' && action === 'messages') {
+          if (runtime.compactController) return json(res, 409, { error: '会话正在压缩，请先停止或等压缩结束。' })
           const body = await readBody(req)
           const rawContent = String(body.content || '')
+          const media = resolveAttachments(body.attachments).map(f => mediaKind(f.path, f.mimeType)).filter(Boolean)
+          for (const path of mediaPaths(rawContent, runtime.workspacePath, { refsOnly: true })) media.push(mediaKind(path))
+          if (media.includes('audio') && providerForRuntime(runtime).provider?.audio !== true) {
+            return json(res, 400, { error: AUDIO_DISABLED })
+          }
+          if (runtime.running && media.length) return json(res, 409, { error: '生成中不能追加音视频，请等这轮结束后再发送。' })
           // 【运行中插话】正在生成时不再直接拒绝：把内容塞进 steering 队列，
           // agent 会在下一轮模型调用前把它作为「执行中补充指令」注入对话。
           // 不打断当前工具批次，用户的话也不会丢。
@@ -3940,6 +3967,10 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { ok: true })
         }
         if (req.method === 'POST' && action === 'abort') {
+          if (runtime.compactController) {
+            runtime.compactController.abort()
+            return json(res, 200, { ok: true, running: false })
+          }
           if (!runtime.running) return json(res, 200, { ok: true, running: false })
           runtime.controller?.abort()
           runtime.agent?.abort()

@@ -174,27 +174,6 @@ export function phoneModeLabel(mode = sessionMode) {
   return { foreground: '前台（操作主屏）', background: '后台（虚拟副屏）', idle: '未操作（idle）' }[mode] || '未选'
 }
 
-// ═══ 识图能力降级 ═══════════════════════════════════════════
-//
-// 网关对不支持的模型**不报错**，而是在响应体里塞一句
-// "[Image input omitted: selected model does not support vision.]" 返回 200。
-// 结果：图片被静默丢弃，模型完全看不到内容，而工具那边一切"正常"。
-//
-// 所以需要在「看到那句话」之后记住这个事实，下次截图直接走 OCR ——
-// 既省一次无用的请求，也让模型真的拿到画面文字。
-// （用户 2026-09-26 问「OCR 哪去了？」指的正是这条从未被触发的降级路径。）
-
-let visionKnownUnavailable = false
-
-/** agent 检测到「图片被网关丢弃」的占位文本时调用。 */
-export function markVisionUnavailable() { visionKnownUnavailable = true }
-
-/** 当前会话是否已知识图不可用。 */
-export function visionUnavailable() { return visionKnownUnavailable }
-
-/** 重置（用户切了 Provider / 开了备用识图后应重试直传）。 */
-export function resetVisionUnavailable() { visionKnownUnavailable = false }
-
 /**
  * OCR 转述：图读不了时的兜底。
  * 优先后端分析（analyzeImage，若配了识图 Provider），失败退本地 tesseract。
@@ -1129,7 +1108,7 @@ export class PhoneScreenshotTool extends Tool {
     })
   }
 
-  async execute(input = {}) {
+  async execute(input = {}, ctx = {}) {
     await ensurePhoneMode()
     { const g = idleGuard('phone_screenshot'); if (g) return g }
     await ensureKeepalive('正在截图')
@@ -1192,15 +1171,7 @@ export class PhoneScreenshotTool extends Tool {
         + `按图上坐标点击时用 phone_tap_xy 并设 from_screenshot:true，工具会自动换算，不要自己乘。`
       : ''
 
-    // ⭐ 已知当前模型看不了图 → 直接走 OCR，别把图发出去白跑一轮。
-    //
-    // 【为什么要判】网关对不支持的模型**不报错**，而是在响应体里塞一句
-    // "[Image input omitted: selected model does not support vision.]" 返回 200。
-    // 于是 ViewImageTool 那个「只在 catch 里降级」的 OCR 分支永远走不到 ——
-    // 图片被静默丢弃，模型看不到任何内容，用户还以为只是"模型不支持"。
-    //
-    // 判据由 setVisionUnavailable() 注入（agent 收到过那种占位文本后置位）。
-    if (visionUnavailable()) {
+    if (ctx.visionUnavailable) {
       const text = await ocrFallback(shared, input.prompt)
       return `手机屏幕截图（OCR 转述，当前模型不支持读图）\n`
         + `屏幕: display ${shotDisplay >= 0 ? shotDisplay : 0}\n`
